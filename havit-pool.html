@@ -1,0 +1,2250 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Havit Professional Pool</title>
+<meta name="claude:search" content="A 3D pixel-art 8-ball pool game where you play as Havit, a bearded pool pro in a waistcoat and bow tie, shooting from behind his back against a rival. Low-resolution software-rendered 3D billiards room with realistic ball physics, spin, throw and cushion rebounds, a corner mini-map of the table, and Havit's face popping in to react to shots. Retro HD-2D billiards simulator.">
+
+<style>
+  html,body{margin:0;height:100%;background:#07070c;overflow:hidden}
+  body{display:flex;align-items:center;justify-content:center}
+  canvas{image-rendering:pixelated;image-rendering:crisp-edges;display:block;cursor:crosshair;outline:none}
+</style>
+</head>
+<body>
+<canvas id="game" width="640" height="400" tabindex="0"></canvas>
+<script>
+'use strict';
+/* =====================================================================
+   HAVIT PROFESSIONAL POOL  -  v2.0.0  (3D "play as Havit" edition)
+   Single-file pixel-art 8-ball simulator: you ARE Havit, every shot is
+   framed from behind his back. Low-res software 3D (320x200, doubled)
+   + 640x400 pixel HUD. See CHANGELOG.md for the full rebuild spec.
+   Sections:
+     1 CONFIG & PALETTE      8 COMMENTARY (HAVIT-CAM POP-UPS)
+     2 FRAMEBUFFER & FONT    9 3D ENGINE (SOFTWARE RASTERISER)
+     3 AUDIO                10 3D SCENE (ROOM, TABLE, LAMP)
+     4 PHYSICS              11 PLAYER SPRITES (3D PAPER DOLLS)
+     5 RULES (WPA 8-BALL)   12 RENDERING (3D VIEW, HUD, MINI-MAP)
+     6 AI                   13 GAME FLOW / 14 INPUT / 15 MAIN LOOP
+     7 HAVIT FACE SPRITE
+   ===================================================================== */
+
+// ============================ 1. CONFIG & PALETTE ============================
+const VW = 640, VH = 400;          // internal pixel resolution
+const S = 200;                     // pixels per metre on the table
+const PX0 = 66, PY0 = 70;          // pixel position of playing-surface origin (x=0,y=0)
+
+const HEX = {
+  ink:'#0b0b12', navy:'#1a1a2a', slate:'#2e2e44', steel:'#4a4a68', mist:'#8a8aa8', silver:'#c8c8dc', white:'#f4f4f0',
+  feltD:'#0f3e6a', feltM:'#175a96', feltL:'#2072b4', feltH:'#2e8cd0', cush:'#114672', cushD:'#0a2e52',   // tournament-blue cloth (v2.1)
+  woodD:'#3b1f0f', woodM:'#6b3a1c', woodL:'#9a5a2c', woodH:'#c8874a',
+  gold:'#e8b84a', goldL:'#fff0a0', goldD:'#a8701a',
+  ivory:'#f0ece0', hole:'#050505', leather:'#5a3a22', chalk:'#3a8ad8',
+  cyan:'#48d8e8', uired:'#ff4a4a', uigreen:'#5aff7a', skin:'#e0ac69', skinD:'#b07a40', hair:'#2a1a10'
+};
+const BALL_HEX = ['#f6f2e6','#ffcc1a','#2a36d8','#d42828','#6a2fa8','#f07a1a','#138a3c','#7a1a24','#141414',
+                  '#ffcc1a','#2a36d8','#e02a2a','#7a32c0','#ff7a12','#16a046','#8a1a2a'];
+function hexRgb(h){ const n = parseInt(h.slice(1),16); return [n>>16&255, n>>8&255, n&255]; }
+function pack(r,g,b){ return ((255<<24)|(b<<16)|(g<<8)|r)>>>0; }
+function C(h){ const [r,g,b] = hexRgb(h); return pack(r,g,b); }
+const COL = {}; for (const k in HEX) COL[k] = C(HEX[k]);
+const BALL_RGB = BALL_HEX.map(hexRgb);
+const BAYER4 = [0,8,2,10,12,4,14,6,3,11,1,9,15,7,13,5];
+const bayer = (x,y) => BAYER4[((y&3)<<2)|(x&3)]/16;
+
+const clamp = (v,a,b) => v<a?a:v>b?b:v;
+const lerp = (a,b,t) => a+(b-a)*t;
+const ease = t => t<0.5 ? 2*t*t : 1-Math.pow(-2*t+2,2)/2;
+function gauss(){ let u=0,v=0; while(!u) u=Math.random(); while(!v) v=Math.random(); return Math.sqrt(-2*Math.log(u))*Math.cos(2*Math.PI*v); }
+function hash2(x,y){ let h = (Math.imul(x,374761393) + Math.imul(y,668265263))|0; h = Math.imul(h^(h>>>13),1274126177); h ^= h>>>16; return (h>>>0)/4294967296; }
+const pick = arr => arr[(Math.random()*arr.length)|0];
+
+const Settings = { diff:1, sound:true, gfx:1 };        // gfx: 1 = HIGH (1.5x render), 0 = STANDARD (1x)
+try { const s = JSON.parse(localStorage.getItem('havitSettings')||'{}'); if (s.diff!==undefined) Settings.diff = s.diff; if (s.sound!==undefined) Settings.sound = s.sound; if (s.gfx!==undefined) Settings.gfx = s.gfx; } catch(e){}
+function saveSettings(){ try { localStorage.setItem('havitSettings', JSON.stringify(Settings)); } catch(e){} }
+
+// ============================ 2. FRAMEBUFFER & FONT ============================
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const FB = ctx.createImageData(VW, VH);
+const fb32 = new Uint32Array(FB.data.buffer);
+let TGT = fb32;                      // current draw target (fb32 or background buffer)
+
+function pset(x,y,c){ x=Math.round(x); y=Math.round(y); if (x<0||y<0||x>=VW||y>=VH) return; TGT[y*VW+x]=c; }
+function fillRect(x,y,w,h,c){
+  x=Math.round(x); y=Math.round(y); w=Math.round(w); h=Math.round(h);
+  let x0=Math.max(0,x), y0=Math.max(0,y), x1=Math.min(VW,x+w), y1=Math.min(VH,y+h);
+  for (let yy=y0; yy<y1; yy++){ const o=yy*VW; for (let xx=x0; xx<x1; xx++) TGT[o+xx]=c; }
+}
+function frameRect(x,y,w,h,c){ fillRect(x,y,w,1,c); fillRect(x,y+h-1,w,1,c); fillRect(x,y,1,h,c); fillRect(x+w-1,y,1,h,c); }
+function shadePx(x,y,f){
+  x=Math.round(x); y=Math.round(y); if (x<0||y<0||x>=VW||y>=VH) return;
+  const i=y*VW+x, c=TGT[i];
+  TGT[i] = pack(((c&255)*f)|0, (((c>>8)&255)*f)|0, (((c>>16)&255)*f)|0);
+}
+function dimAll(f){ for (let i=0;i<TGT.length;i++){ const c=TGT[i]; TGT[i]=pack(((c&255)*f)|0,(((c>>8)&255)*f)|0,(((c>>16)&255)*f)|0); } }
+function line(x0,y0,x1,y1,c,dash=0,phase=0){
+  x0=Math.round(x0); y0=Math.round(y0); x1=Math.round(x1); y1=Math.round(y1);
+  const dx=Math.abs(x1-x0), sx=x0<x1?1:-1, dy=-Math.abs(y1-y0), sy=y0<y1?1:-1;
+  let err=dx+dy, i=0;
+  for (let guard=0; guard<4000; guard++){
+    if (!dash || ((((i+phase)/dash)|0)&1)===0) pset(x0,y0,c);
+    if (x0===x1 && y0===y1) break;
+    const e2=2*err; if (e2>=dy){ err+=dy; x0+=sx; } if (e2<=dx){ err+=dx; y0+=sy; } i++;
+  }
+}
+function circleFill(cx,cy,r,c){
+  for (let dy=-Math.ceil(r); dy<=Math.ceil(r); dy++) for (let dx=-Math.ceil(r); dx<=Math.ceil(r); dx++)
+    if (dx*dx+dy*dy <= r*r) pset(cx+dx, cy+dy, c);
+}
+function ring(cx,cy,r,c,dash=0){
+  cx=Math.round(cx); cy=Math.round(cy);
+  const R=Math.ceil(r)+1;
+  for (let dy=-R; dy<=R; dy++) for (let dx=-R; dx<=R; dx++){
+    const d=Math.sqrt(dx*dx+dy*dy);
+    if (Math.abs(d-r)<0.5){
+      if (dash){ const a=Math.atan2(dy,dx); if ((Math.floor((a+Math.PI)*r/dash))&1) continue; }
+      pset(cx+dx,cy+dy,c);
+    }
+  }
+}
+function bevelBox(x,y,w,h,fill,hi,lo){ fillRect(x,y,w,h,fill); fillRect(x,y,w,1,hi); fillRect(x,y,1,h,hi); fillRect(x,y+h-1,w,1,lo); fillRect(x+w-1,y,1,h,lo); }
+
+// 5x7 bitmap font. Each glyph = 7 rows, 5 bits per row (16 = leftmost pixel).
+const FONT = {
+  'A':[14,17,17,31,17,17,17],'B':[30,17,17,30,17,17,30],'C':[14,17,16,16,16,17,14],'D':[30,17,17,17,17,17,30],
+  'E':[31,16,16,30,16,16,31],'F':[31,16,16,30,16,16,16],'G':[14,17,16,23,17,17,15],'H':[17,17,17,31,17,17,17],
+  'I':[14,4,4,4,4,4,14],'J':[7,2,2,2,2,18,12],'K':[17,18,20,24,20,18,17],'L':[16,16,16,16,16,16,31],
+  'M':[17,27,21,21,17,17,17],'N':[17,17,25,21,19,17,17],'O':[14,17,17,17,17,17,14],'P':[30,17,17,30,16,16,16],
+  'Q':[14,17,17,17,21,18,13],'R':[30,17,17,30,20,18,17],'S':[15,16,16,14,1,1,30],'T':[31,4,4,4,4,4,4],
+  'U':[17,17,17,17,17,17,14],'V':[17,17,17,17,17,10,4],'W':[17,17,17,21,21,21,10],'X':[17,17,10,4,10,17,17],
+  'Y':[17,17,10,4,4,4,4],'Z':[31,1,2,4,8,16,31],
+  '0':[14,17,19,21,25,17,14],'1':[4,12,4,4,4,4,14],'2':[14,17,1,2,4,8,31],'3':[31,2,4,2,1,17,14],
+  '4':[2,6,10,18,31,2,2],'5':[31,16,30,1,1,17,14],'6':[6,8,16,30,17,17,14],'7':[31,1,2,4,8,8,8],
+  '8':[14,17,17,14,17,17,14],'9':[14,17,17,15,1,2,12],
+  ' ':[0,0,0,0,0,0,0],'.':[0,0,0,0,0,12,12],',':[0,0,0,0,12,4,8],'!':[4,4,4,4,4,0,4],'?':[14,17,1,2,4,0,4],
+  ':':[0,12,12,0,12,12,0],';':[0,12,12,0,12,4,8],"'":[4,4,8,0,0,0,0],'"':[10,10,0,0,0,0,0],'-':[0,0,0,14,0,0,0],
+  '+':[0,4,4,31,4,4,0],'/':[0,1,2,4,8,16,0],'(':[2,4,8,8,8,4,2],')':[8,4,2,2,2,4,8],'%':[24,25,2,4,8,19,3],
+  '&':[12,18,20,8,21,18,13],'#':[10,10,31,10,31,10,10],'=':[0,0,31,0,31,0,0],'<':[2,4,8,16,8,4,2],
+  '>':[8,4,2,1,2,4,8],'_':[0,0,0,0,0,0,31],'*':[0,4,21,14,21,4,0],'[':[14,8,8,8,8,8,14],']':[14,2,2,2,2,2,14],
+  '|':[4,4,4,4,4,4,4],'°':[12,18,18,12,0,0,0],'·':[0,0,0,12,12,0,0]
+};
+// Hebrew 5x7 glyphs (v2.5). [firstRow, rows]: regular letters sit on rows 1-5, ל starts on row 0, final forms descend to row 6.
+const HEBG = {
+ 'א':[1,["#...#","#..#.","..#..",".#.#.","#...#"]],
+ 'ב':[1,["####.","....#","....#","....#","#####"]],
+ 'ג':[1,["####.","...#.","...#.","..##.","##.#."]],
+ 'ד':[1,["#####","...#.","...#.","...#.","...#."]],
+ 'ה':[1,["#####","....#","#...#","#...#","#...#"]],
+ 'ו':[1,["..##.","...#.","...#.","...#.","...#."]],
+ 'ז':[1,[".####","..#..","..#..","..#..","..#.."]],
+ 'ח':[1,["#####","#...#","#...#","#...#","#...#"]],
+ 'ט':[1,["#...#","#...#","#.#.#","#..##",".###."]],
+ 'י':[1,[".##..","..#..",".....",".....","....."]],
+ 'כ':[1,["####.","....#","....#","....#","####."]],
+ 'ך':[1,["####.","....#","....#","....#","....#","....#"]],
+ 'ל':[0,["#....","#....","####.","...#.","...#.","###.."]],
+ 'מ':[1,["####.","#...#","#..##","#.#.#","##..#"]],
+ 'ם':[1,["#####","#...#","#...#","#...#","#####"]],
+ 'נ':[1,["..###","....#","....#","....#","####."]],
+ 'ן':[1,["###..","..#..","..#..","..#..","..#..","..#.."]],
+ 'ס':[1,[".###.","#...#","#...#","#...#",".###."]],
+ 'ע':[1,["#...#","#...#",".#.#.","..#..",".##.."]],
+ 'פ':[1,["####.","#...#","#.##.","#..#.","####."]],
+ 'ף':[1,["####.","#...#","#.##.","#..#.","#..#.","...#."]],
+ 'צ':[1,["#...#",".#.#.","..#..","..##.","####."]],
+ 'ץ':[1,["#...#",".#.#.","..#..","..#..","..#..","..#.."]],
+ 'ק':[1,["#####","....#","#...#","#....","#....","#...."]],
+ 'ר':[1,["####.","....#","....#","....#","....#"]],
+ 'ש':[1,["#.#.#","#.#.#","#.#.#","#.#.#",".###."]],
+ 'ת':[1,["#####","#...#","#...#","#...#","##..#"]],
+};
+for (const k in HEBG){ const [r0,rows]=HEBG[k], g=[0,0,0,0,0,0,0]; rows.forEach((str,i)=>{ let v=0; for (let c=0;c<5;c++) if (str[c]==='#') v|=16>>c; g[r0+i]=v; }); FONT[k]=g; }
+const HEB_RE=/[\u0590-\u05FF]/;
+const rtl = s => HEB_RE.test(s) ? [...s].reverse().join('') : s;     // Hebrew is drawn right-to-left by reversing the string (pure-Hebrew lines only)
+// v2.7: readable Hebrew. 6 wide x 10 tall cells (6-row body, ascender rows for ל above, descender rows for final forms below), advance 7.
+const HEBTBL = {"א":{"b":["#...#.","##.##.","..##..",".##.#.","##..##","#....#"]},"ב":{"b":["#####.",".....#",".....#",".....#",".....#","######"]},"ג":{"b":["#####.","....#.","....#.","...##.","..#.#.",".#..#."]},"ד":{"b":["######","....#.","....#.","....#.","....#.","....#."]},"ה":{"b":["#####.",".....#","#....#","#....#","#....#","#....#"]},"ו":{"b":["..###.","....#.","....#.","....#.","....#.","....#."]},"ז":{"b":["#####.","...#..","...#..","...#..","...#..","...#.."]},"ח":{"b":["######","#....#","#....#","#....#","#....#","#....#"]},"ט":{"b":["#....#","#....#","#..#.#","#.#..#","#.#..#",".####."]},"י":{"b":["..##..","..##..","...#..","......","......","......"]},"כ":{"b":["####..","....#.","....#.","....#.","....#.","####.."]},"ך":{"b":["#####.",".....#",".....#",".....#",".....#",".....#"],"d":[".....#",".....#"]},"ל":{"a":["#.....","#....."],"b":["#####.",".....#",".....#","....#.","..##..","###..."]},"מ":{"b":["#####.","#...#.","#..##.","#.#.#.","##..#.","#...#."]},"ם":{"b":["######","#....#","#....#","#....#","#....#","######"]},"נ":{"b":["..###.","....#.","....#.","....#.","....#.","#####."]},"ן":{"b":["..###.","....#.","....#.","....#.","....#.","....#."],"d":["....#.","....#."]},"ס":{"b":["#####.","#....#","#....#","#....#","#....#","#####."]},"ע":{"b":["#...#.","#...#.","#...#.","#..#..",".##...","..###."]},"פ":{"b":["#####.","#....#","#.##.#","#.#..#","#.#..#","######"]},"ף":{"b":["#####.","#....#","#.##.#","#.#..#","#.#..#","#.#..#"],"d":["#.#...","#....."]},"צ":{"b":["#...#.","#...#.",".#.#..","..#...","..##..","#####."]},"ץ":{"b":["#...#.","#...#.",".#.#..","..#...","..#...","..#..."],"d":["..#...","..#..."]},"ק":{"b":["######",".....#","#....#","#....#","#.....","#....."],"d":["#.....","#....."]},"ר":{"b":["#####.",".....#",".....#",".....#",".....#",".....#"]},"ש":{"b":["#..#.#","#..#.#","#..#.#","#..#.#","#..#.#","######"]},"ת":{"b":["######","#....#","#....#","#....#","#....#","##...#"]}}
+;
+const HFONT = {};
+for (const k in HEBTBL){ const e=HEBTBL[k], rows=[0,0,0,0,0,0,0,0,0,0], pk=str=>{ let v=0; for (let c=0;c<6;c++) if (str[c]==='#') v|=32>>c; return v; };
+  (e.a||[]).forEach((t,i)=>rows[i]=pk(t)); e.b.forEach((t,i)=>rows[2+i]=pk(t)); (e.d||[]).forEach((t,i)=>rows[8+i]=pk(t)); HFONT[k]=rows; }
+// v2.8: high-detail Hebrew. The hand-drawn 6x6 shapes (HFONT) proved unreadable, so Hebrew letters are now rasterised at runtime from the
+// system Hebrew sans font (bold, ~9 px per text scale), thresholded to hard 1-bit pixels and cached. HFONT remains as the fallback if no font draws.
+const HGL = {}, hctx = document.createElement('canvas').getContext('2d', {willReadFrequently:true});
+function hebGlyph(ch,sc){
+  const key=ch+'|'+sc; if (key in HGL) return HGL[key];
+  const size=Math.round(9*sc), N=Math.ceil(size*2); hctx.canvas.width=N; hctx.canvas.height=N;
+  hctx.font='bold '+size+'px "Arial Hebrew","Arial","Segoe UI","Noto Sans Hebrew","Helvetica Neue",sans-serif'; hctx.textBaseline='alphabetic';
+  hctx.clearRect(0,0,N,N); hctx.fillStyle='#000'; const bx=Math.round(size*0.4), by=Math.round(size*1.2); hctx.fillText(ch,bx,by);
+  const adv=Math.round(hctx.measureText(ch).width)+Math.max(1,Math.round(sc*0.6)), d=hctx.getImageData(0,0,N,N).data, pts=[];
+  for (let y=0;y<N;y++) for (let x=0;x<N;x++) if (d[(y*N+x)*4+3]>120) pts.push([x-bx,y-by]);
+  return HGL[key]= pts.length ? {pts,adv} : null;
+}
+const chAdv = (ch,sc) => { if (!HFONT[ch]) return 6*sc; const g=hebGlyph(ch,sc); return g ? g.adv : 7*sc; };
+const textW = (s,sc=1) => { let w=0; for (const ch of String(s)) w+=chAdv(ch,sc); return w-sc; };
+function text(str,x,y,col,sc=1,shadow){
+  str = String(str).toUpperCase();
+  if (shadow!==undefined) text(str,x+sc,y+sc,shadow,sc);
+  str = rtl(str);
+  let cx = Math.round(x); y = Math.round(y);
+  for (const ch of str){
+    const HF = HFONT[ch];
+    if (HF){ const hg=hebGlyph(ch,sc);
+      if (hg){ const by=y+7*sc; for (const [px,py] of hg.pts) fillRect(cx+px,by+py,1,1,col); cx+=hg.adv; continue; }
+      for (let r=0;r<10;r++){ const row=HF[r]; if (!row) continue; for (let c=0;c<6;c++) if (row & (32>>c)) fillRect(cx+c*sc, y+(r-2)*sc, sc, sc, col); } cx += 7*sc; continue; }
+    const g = FONT[ch] || FONT['?'];
+    for (let r=0;r<7;r++){ const row=g[r]; if (!row) continue;
+      for (let c=0;c<5;c++) if (row & (16>>c)) fillRect(cx+c*sc, y+r*sc, sc, sc, col); }
+    cx += 6*sc;
+  }
+}
+const textC = (s,cx,y,col,sc=1,sh) => text(s, Math.round(cx - textW(s,sc)/2), y, col, sc, sh);
+function wrap(str, max){
+  const words=String(str).split(' '), lines=[]; let cur='';
+  for (const w of words){ if ((cur+' '+w).trim().length > max){ if (cur) lines.push(cur); cur=w; } else cur=(cur+' '+w).trim(); }
+  if (cur) lines.push(cur); return lines;
+}
+
+// ============================ 3. AUDIO (WebAudio synth) ============================
+const SFX = {
+  ac:null, out:null, noise:null, last:{},
+  init(){
+    if (this.ac){ if (this.ac.state==='suspended') this.ac.resume(); return; }
+    const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
+    this.ac = new AC(); this.out = this.ac.createGain(); this.out.gain.value = 0.6; this.out.connect(this.ac.destination);
+    const len = this.ac.sampleRate*0.5|0, buf = this.ac.createBuffer(1,len,this.ac.sampleRate), d = buf.getChannelData(0);
+    for (let i=0;i<len;i++) d[i] = Math.random()*2-1; this.noise = buf;
+  },
+  tone(f,dur,vol,type='sine',t0=0,f1){
+    const ac=this.ac, t=ac.currentTime+t0, o=ac.createOscillator(), g=ac.createGain();
+    o.type=type; o.frequency.setValueAtTime(f,t); if (f1) o.frequency.exponentialRampToValueAtTime(f1,t+dur);
+    g.gain.setValueAtTime(0.0001,t); g.gain.exponentialRampToValueAtTime(Math.max(0.0002,vol),t+0.002); g.gain.exponentialRampToValueAtTime(0.0001,t+dur);
+    o.connect(g); g.connect(this.out); o.start(t); o.stop(t+dur+0.03);
+  },
+  burst(dur,vol,ft,freq,t0=0,q=1){
+    const ac=this.ac, t=ac.currentTime+t0, s=ac.createBufferSource(), f=ac.createBiquadFilter(), g=ac.createGain();
+    s.buffer=this.noise; f.type=ft; f.frequency.value=freq; f.Q.value=q;
+    g.gain.setValueAtTime(Math.max(0.0002,vol),t); g.gain.exponentialRampToValueAtTime(0.0001,t+dur);
+    s.connect(f); f.connect(g); g.connect(this.out); s.start(t, Math.random()*0.3); s.stop(t+dur+0.03);
+  },
+  play(type, x=1){
+    if (!this.ac || !Settings.sound) return;
+    const now = performance.now(); if (this.last[type] && now-this.last[type] < 22) return; this.last[type]=now;
+    x = clamp(x,0,1);
+    switch(type){
+      case 'ball':  { const v=0.04+0.55*x; this.tone(2300+Math.random()*500,0.045,v); this.tone(4800+Math.random()*400,0.02,v*0.35); this.burst(0.018,v*0.5,'highpass',3500); break; }
+      case 'cush':  { const v=0.06+0.45*x; this.tone(150,0.09,v,'sine',0,80); this.burst(0.05,v*0.35,'lowpass',900); break; }
+      case 'cue':   { const v=0.15+0.5*x; this.burst(0.035,v,'bandpass',1800,0,1.5); this.tone(1100,0.03,v*0.6,'triangle'); break; }
+      case 'pocket':{ this.tone(95,0.18,0.35,'sine',0,60); this.burst(0.06,0.25,'lowpass',600,0.04); this.burst(0.05,0.18,'lowpass',500,0.11); this.burst(0.04,0.12,'lowpass',400,0.17); break; }
+      case 'ui':    this.tone(880,0.05,0.10,'square'); break;
+      case 'select':this.tone(660,0.06,0.12,'square'); this.tone(990,0.08,0.10,'square',0.06); break;
+      case 'win':   [523,659,784,1046].forEach((f,i)=>this.tone(f,0.2,0.16,'square',i*0.12)); break;
+      case 'lose':  [392,330,262].forEach((f,i)=>this.tone(f,0.28,0.16,'square',i*0.16)); break;
+      case 'foul':  this.tone(200,0.25,0.18,'sawtooth',0,120); break;
+    }
+  }
+};
+
+// ============================ 4. PHYSICS ============================
+// World frame (right-handed): x = right along table length, y = down the screen, z = INTO the table.
+// "Up" (towards the viewer) is therefore (0,0,-1). Units: metres, seconds, kg, rad/s.
+const P = {
+  L:2.54, W:1.27, R:0.028575, M:0.17, G:9.81,
+  MU_S:0.20,   // sliding friction ball-cloth
+  MU_R:0.013,  // rolling resistance
+  MU_SP:0.022, // spinning (z-spin) friction coefficient (scaled by R)
+  E_BB:0.95, MU_BB:0.06,   // ball-ball restitution / friction (throw)
+  E_C:0.75,  MU_C:0.20,    // cushion restitution / friction
+  DT:1/240, CORNER:0.081, SIDE:0.0635, CUSH_W:0.045, WOOD_W:0.075,
+  SQUIRT:0.035, VMIN:0.2, VMAX:11.0
+};
+const BALL_PX = P.R*S;
+const tx = x => PX0 + x*S, ty = y => PY0 + y*S;
+const groupOf = n => (n>=1&&n<=7) ? 'solids' : (n>=9&&n<=15) ? 'stripes' : null;
+const otherGroup = g => g==='solids' ? 'stripes' : 'solids';
+const powerToV = p => P.VMIN + (P.VMAX-P.VMIN)*p*p;
+const vToPower = V => Math.sqrt(clamp((V-P.VMIN)/(P.VMAX-P.VMIN),0,1));
+
+// ---- table geometry: cushion segments (with jaws) and pockets ----
+const SEGS = [], POCKETS = [], CUSH_POLYS = [];
+(function buildTable(){
+  const {L,W,CORNER:Cn,SIDE:Sd,CUSH_W:CW} = P;
+  const c142=0.7880, s142=0.6157;           // corner jaw: 142 deg to the rail
+  const c104=0.2419, s104=0.9703;           // side jaw: 104 deg to the rail
+  function jawEnd(a,d,out){ const t = CW/Math.abs(d[0]*out[0]+d[1]*out[1]); return [a[0]+d[0]*t, a[1]+d[1]*t]; }
+  function addSeg(a,b,jaw,ref){
+    const dx=b[0]-a[0], dy=b[1]-a[1], len=Math.hypot(dx,dy), ux=dx/len, uy=dy/len;
+    let nx=-uy, ny=ux; if ((ref[0]-a[0])*nx+(ref[1]-a[1])*ny < 0){ nx=-nx; ny=-ny; }
+    SEGS.push({ax:a[0],ay:a[1],bx:b[0],by:b[1],ux,uy,nx,ny,len,jaw});
+  }
+  const pieces = [
+    {A:[Cn,0],   dA:[-c142,-s142], B:[L/2-Sd,0], dB:[ c104,-s104], out:[0,-1]},
+    {A:[L/2+Sd,0],dA:[-c104,-s104],B:[L-Cn,0],   dB:[ c142,-s142], out:[0,-1]},
+    {A:[Cn,W],   dA:[-c142, s142], B:[L/2-Sd,W], dB:[ c104, s104], out:[0, 1]},
+    {A:[L/2+Sd,W],dA:[-c104, s104],B:[L-Cn,W],   dB:[ c142, s142], out:[0, 1]},
+    {A:[0,Cn],   dA:[-s142,-c142], B:[0,W-Cn],   dB:[-s142, c142], out:[-1,0]},
+    {A:[L,Cn],   dA:[ s142,-c142], B:[L,W-Cn],   dB:[ s142, c142], out:[ 1,0]},
+  ];
+  for (const p of pieces){
+    const ea = jawEnd(p.A,p.dA,p.out), eb = jawEnd(p.B,p.dB,p.out);
+    addSeg(p.A, p.B, false, [L/2,W/2]);
+    const ab = [p.B[0]-p.A[0], p.B[1]-p.A[1]], l = Math.hypot(ab[0],ab[1]); ab[0]/=l; ab[1]/=l;
+    addSeg(p.A, ea, true, [p.A[0]-ab[0]*0.03 - p.out[0]*0.01, p.A[1]-ab[1]*0.03 - p.out[1]*0.01]);
+    addSeg(p.B, eb, true, [p.B[0]+ab[0]*0.03 - p.out[0]*0.01, p.B[1]+ab[1]*0.03 - p.out[1]*0.01]);
+    CUSH_POLYS.push([p.A, p.B, eb, ea]);
+  }
+  const co=0.012, cr=0.048, sr=0.045, k=0.7071;
+  const add = (id,name,type,x,y,r,ax,ay,bx,by,hole) => POCKETS.push({id,name,type,x,y,r,ax,ay,bis:[bx,by],hole});
+  add(0,'TOP LEFT',    'corner', -co,   -co,   cr, 0.02,   0.02,    k,  k, 0.057);
+  add(1,'TOP SIDE',    'side',   L/2,   -0.026,sr, L/2,   -0.01,    0,  1, 0.054);
+  add(2,'TOP RIGHT',   'corner', L+co,  -co,   cr, L-0.02, 0.02,   -k,  k, 0.057);
+  add(3,'BOTTOM LEFT', 'corner', -co,   W+co,  cr, 0.02,   W-0.02,  k, -k, 0.057);
+  add(4,'BOTTOM SIDE', 'side',   L/2,   W+0.026,sr,L/2,    W+0.01,  0, -1, 0.054);
+  add(5,'BOTTOM RIGHT','corner', L+co,  W+co,  cr, L-0.02, W-0.02, -k, -k, 0.057);
+})();
+
+// ---- balls & world ----
+function randomOri(){
+  let x=gauss(),y=gauss(),z=gauss(); const l=Math.hypot(x,y,z)||1; x/=l;y/=l;z/=l;
+  const a=Math.random()*Math.PI*2, c=Math.cos(a), s=Math.sin(a), t=1-c;
+  return [t*x*x+c, t*x*y-s*z, t*x*z+s*y,  t*x*y+s*z, t*y*y+c, t*y*z-s*x,  t*x*z-s*y, t*y*z+s*x, t*z*z+c];
+}
+function makeBall(n,x,y){ return {n,x,y,vx:0,vy:0,wx:0,wy:0,wz:0,on:true,ori:randomOri(),cush:0,hit:false,hx:0,hy:0}; }
+function newRec(){ return {firstHit:-1, firstCut:0, railAfter:false, railBalls:new Set(), pocketed:[], scratch:false, jaw:new Set(), contacts:0}; }
+function createWorld(){ const w={balls:[],rec:newRec(),sinks:[],hooks:null,sim:false,steps:0}; for (let n=0;n<16;n++) w.balls.push(makeBall(n,0,0)); return w; }
+
+// 9-ball rack: diamond (1 at the apex, 9 in the centre, 2-8 random), balls 10-15 stay off the table
+function rack9(w){
+  const R=P.R, fx=P.L*0.75, fy=P.W/2, gap=0.00012, dxr=(2*R+gap)*Math.cos(Math.PI/6);
+  const rest=[3,4,5,6,7,8]; for (let i=rest.length-1;i>0;i--){ const j=(Math.random()*(i+1))|0; [rest[i],rest[j]]=[rest[j],rest[i]]; }
+  const rows=[[1],[rest[0],rest[1]],[rest[2],9,rest[3]],[rest[4],rest[5]],[2]];   // 1 at the front apex, 2 at the back apex, 9 in the centre
+  for (const b of w.balls){ b.on=false; b.vx=b.vy=b.wx=b.wy=b.wz=0; b.ori=randomOri(); }
+  rows.forEach((row,r)=>row.forEach((n,j)=>{ const b=w.balls[n]; b.x=fx+r*dxr+(Math.random()-0.5)*0.001; b.y=fy+(j-(row.length-1)/2)*(2*R+gap)+(Math.random()-0.5)*0.001; b.on=true; }));
+  for (let it=0; it<40; it++) for (let i=1;i<10;i++) for (let j=i+1;j<10;j++){
+    const a=w.balls[i], b=w.balls[j], dx=b.x-a.x, dy=b.y-a.y, d=Math.hypot(dx,dy);
+    if (d<2*R+0.00005){ const p=(2*R+0.00005-d)/2; a.x-=dx/d*p; a.y-=dy/d*p; b.x+=dx/d*p; b.y+=dy/d*p; }
+  }
+  const cue=w.balls[0]; cue.x=P.L*0.2; cue.y=P.W/2; cue.on=true; w.sinks.length=0;
+}
+function rackBalls(w,mode){
+  if (mode==='9') return rack9(w);
+  const R=P.R, fx=P.L*0.75, fy=P.W/2, gap=0.00012, dxr=(2*R+gap)*Math.cos(Math.PI/6);
+  const shuffle=a=>{ for(let i=a.length-1;i>0;i--){ const j=(Math.random()*(i+1))|0; [a[i],a[j]]=[a[j],a[i]]; } return a; };
+  const solids=shuffle([1,2,3,4,5,6,7]), stripes=shuffle([9,10,11,12,13,14,15]);
+  const slots=[]; for (let r=0;r<5;r++) for (let j=0;j<=r;j++) slots.push([r,j]);
+  const order=new Array(15).fill(0);
+  const idx=(r,j)=>slots.findIndex(s=>s[0]===r&&s[1]===j);
+  order[idx(2,1)]=8;
+  const sFirst=Math.random()<0.5;
+  order[idx(4,0)] = sFirst ? solids.pop() : stripes.pop();
+  order[idx(4,4)] = sFirst ? stripes.pop() : solids.pop();
+  const rest=shuffle(solids.concat(stripes));
+  for (let i=0;i<15;i++) if (!order[i]) order[i]=rest.pop();
+  for (const b of w.balls){ b.on=false; b.vx=b.vy=b.wx=b.wy=b.wz=0; b.ori=randomOri(); }
+  slots.forEach(([r,j],i)=>{
+    const b=w.balls[order[i]];
+    b.x = fx + r*dxr + (Math.random()-0.5)*0.001;   // +-0.5 mm imperfect rack (spreads break energy)
+    b.y = fy + (j-r/2)*(2*R+gap) + (Math.random()-0.5)*0.001;
+    b.on = true;
+  });
+  // relax any overlaps created by the jitter
+  for (let it=0; it<40; it++) for (let i=1;i<16;i++) for (let j=i+1;j<16;j++){
+    const a=w.balls[i], b=w.balls[j], dx=b.x-a.x, dy=b.y-a.y, d=Math.hypot(dx,dy);
+    if (d<2*R+0.00005){ const p=(2*R+0.00005-d)/2; a.x-=dx/d*p; a.y-=dy/d*p; b.x+=dx/d*p; b.y+=dy/d*p; }
+  }
+  const cue=w.balls[0]; cue.x=P.L*0.2; cue.y=P.W/2; cue.on=true;
+  w.sinks.length=0;
+}
+
+// ---- time of impact helpers (continuous collision detection) ----
+function toiBB(a,b,tMax){
+  const dx=b.x-a.x, dy=b.y-a.y, vx=b.vx-a.vx, vy=b.vy-a.vy;
+  const bq = dx*vx+dy*vy; if (bq >= 0) return null;
+  const c = dx*dx+dy*dy-4*P.R*P.R; if (c <= 0) return 0;
+  const aq = vx*vx+vy*vy, disc = bq*bq-aq*c; if (disc < 0) return null;
+  const t = (-bq-Math.sqrt(disc))/aq; return t <= tMax ? t : null;
+}
+function toiSeg(b,s,tMax){
+  let best=null; const R=P.R;
+  const vn = b.vx*s.nx + b.vy*s.ny;
+  if (vn < 0){
+    const d0 = (b.x-s.ax)*s.nx + (b.y-s.ay)*s.ny;
+    if (d0 > -R*0.5){
+      const t = d0 <= R ? 0 : (R-d0)/vn;
+      if (t <= tMax){
+        const px=b.x+b.vx*t, py=b.y+b.vy*t, pr=(px-s.ax)*s.ux+(py-s.ay)*s.uy;
+        if (pr>=0 && pr<=s.len){ best={t,nx:s.nx,ny:s.ny}; tMax=t; }
+      }
+    }
+  }
+  for (let e=0;e<2;e++){
+    const ex=e?s.bx:s.ax, ey=e?s.by:s.ay, dx=b.x-ex, dy=b.y-ey, bq=dx*b.vx+dy*b.vy;
+    if (bq >= 0) continue;
+    const c=dx*dx+dy*dy-R*R; let t;
+    if (c<=0) t=0; else { const aq=b.vx*b.vx+b.vy*b.vy, disc=bq*bq-aq*c; if (disc<0) continue; t=(-bq-Math.sqrt(disc))/aq; }
+    if (t <= tMax){ const px=b.x+b.vx*t-ex, py=b.y+b.vy*t-ey, d=Math.hypot(px,py)||1; best={t,nx:px/d,ny:py/d}; tMax=t; }
+  }
+  return best;
+}
+
+// ---- collision responses (impulses per unit mass) ----
+function collideBB(w,a,b){
+  const R=P.R; let nx=b.x-a.x, ny=b.y-a.y; const d=Math.hypot(nx,ny)||1e-9; nx/=d; ny/=d;
+  const vrel=(a.vx-b.vx)*nx+(a.vy-b.vy)*ny; if (vrel<=0) return;
+  if (w.rec){
+    const r=w.rec; r.contacts++;
+    if (r.firstHit<0 && (a.n===0||b.n===0)){
+      const cue=a.n===0?a:b, ob=a.n===0?b:a, sp=Math.hypot(cue.vx,cue.vy)||1;
+      const cn = ((ob.x-cue.x)*cue.vx+(ob.y-cue.y)*cue.vy)/(d*sp);
+      r.firstHit=ob.n; r.firstCut=Math.acos(clamp(cn,-1,1))*180/Math.PI;
+    }
+    if (!a.hit){ a.hit=true; a.hx=a.x; a.hy=a.y; } if (!b.hit){ b.hit=true; b.hx=b.x; b.hy=b.y; }
+  }
+  const Jn=(1+P.E_BB)*vrel/2;
+  a.vx-=Jn*nx; a.vy-=Jn*ny; b.vx+=Jn*nx; b.vy+=Jn*ny;
+  // contact friction -> throw & spin transfer
+  let sx=(a.vx-R*a.wz*ny)-(b.vx+R*b.wz*ny);
+  let sy=(a.vy+R*a.wz*nx)-(b.vy-R*b.wz*nx);
+  const sz=R*(a.wx*ny-a.wy*nx)+R*(b.wx*ny-b.wy*nx);
+  const sn=sx*nx+sy*ny; sx-=sn*nx; sy-=sn*ny;
+  const sm=Math.hypot(sx,sy,sz);
+  if (sm>1e-9){
+    const Jt=Math.min(P.MU_BB*Jn, sm/7), fx=-Jt*sx/sm, fy=-Jt*sy/sm, fz=-Jt*sz/sm, k=5/(2*R*R);
+    a.vx+=fx; a.vy+=fy; b.vx-=fx; b.vy-=fy;
+    const tx_=R*ny*fz, ty_=-R*nx*fz, tz_=R*(nx*fy-ny*fx);
+    a.wx+=k*tx_; a.wy+=k*ty_; a.wz+=k*tz_; b.wx+=k*tx_; b.wy+=k*ty_; b.wz+=k*tz_;
+  }
+  if (w.hooks) w.hooks.bb(vrel);
+}
+function collideCush(w,b,s,nx,ny){
+  const R=P.R, vn=b.vx*nx+b.vy*ny; if (vn>=0) return;
+  const Jn=-(1+P.E_C)*vn;
+  b.vx+=Jn*nx; b.vy+=Jn*ny;
+  let sx=b.vx+R*b.wz*ny, sy=b.vy-R*b.wz*nx; const sz=R*(b.wy*nx-b.wx*ny);
+  const sn=sx*nx+sy*ny; sx-=sn*nx; sy-=sn*ny;
+  const sm=Math.hypot(sx,sy,sz);
+  if (sm>1e-9){
+    const Jt=Math.min(P.MU_C*Jn, sm/3.5), fx=-Jt*sx/sm, fy=-Jt*sy/sm, fz=-Jt*sz/sm, k=5/(2*R*R);
+    b.vx+=fx; b.vy+=fy;
+    b.wx+=k*(-R*ny*fz); b.wy+=k*(R*nx*fz); b.wz+=k*(R*(ny*fx-nx*fy));
+  }
+  if (!s.jaw) b.cush++;      // jaw rattles don't count as a bank
+  if (w.rec){ const r=w.rec; if (r.firstHit>=0) r.railAfter=true; if (b.n!==0) r.railBalls.add(b.n); if (s.jaw) r.jaw.add(b.n); }
+  if (w.hooks) w.hooks.cush(-vn);
+}
+
+// ---- cloth friction: sliding -> rolling -> stop, plus z-spin decay ----
+function cloth(b,dt){
+  const R=P.R, ux=b.vx+R*b.wy, uy=b.vy-R*b.wx, us=Math.hypot(ux,uy);
+  if (us>1e-4){
+    const dv=P.MU_S*P.G*dt, k=Math.min(1, us/(3.5*dv)), fx=-ux/us, fy=-uy/us, a=dv*k;
+    b.vx+=fx*a; b.vy+=fy*a;
+    b.wx+=-(5/(2*R))*fy*a; b.wy+=(5/(2*R))*fx*a;
+  } else {
+    const sp=Math.hypot(b.vx,b.vy);
+    if (sp>0){ const ns=Math.max(0, sp-P.MU_R*P.G*dt); b.vx*=ns/sp; b.vy*=ns/sp; if (ns<0.004){ b.vx=0; b.vy=0; } }
+    b.wx=b.vy/R; b.wy=-b.vx/R;
+  }
+  if (b.wz!==0){ const d=5*P.MU_SP*P.G/(2*R)*dt; b.wz = Math.abs(b.wz)<=d ? 0 : b.wz-Math.sign(b.wz)*d; }
+  if (b.vx===0 && b.vy===0 && Math.hypot(b.wx,b.wy)<0.05){ b.wx=0; b.wy=0; if (Math.abs(b.wz)<1) b.wz=0; }
+}
+function rotateOri(b,dt){
+  const wm=Math.hypot(b.wx,b.wy,b.wz); if (wm<1e-6) return;
+  const ang=wm*dt, kx=b.wx/wm, ky=b.wy/wm, kz=b.wz/wm, c=Math.cos(ang), s=Math.sin(ang), t=1-c;
+  const r=[t*kx*kx+c, t*kx*ky-s*kz, t*kx*kz+s*ky, t*kx*ky+s*kz, t*ky*ky+c, t*ky*kz-s*kx, t*kx*kz-s*ky, t*ky*kz+s*kx, t*kz*kz+c];
+  const m=b.ori, o=new Array(9);
+  for (let i=0;i<3;i++) for (let j=0;j<3;j++) o[i*3+j]=r[i*3]*m[j]+r[i*3+1]*m[3+j]+r[i*3+2]*m[6+j];
+  b.ori=o;
+}
+function orthoN(m){
+  let ax=m[0],ay=m[3],az=m[6]; let l=Math.hypot(ax,ay,az); ax/=l; ay/=l; az/=l;
+  let bx=m[1],by=m[4],bz=m[7]; const d=ax*bx+ay*by+az*bz; bx-=d*ax; by-=d*ay; bz-=d*az; l=Math.hypot(bx,by,bz); bx/=l; by/=l; bz/=l;
+  m[0]=ax; m[3]=ay; m[6]=az; m[1]=bx; m[4]=by; m[7]=bz; m[2]=ay*bz-az*by; m[5]=az*bx-ax*bz; m[8]=ax*by-ay*bx;
+}
+const isMovingBall = b => b.on && (b.vx!==0 || b.vy!==0 || Math.abs(b.wx)>0.05 || Math.abs(b.wy)>0.05);
+const anyMoving = w => w.balls.some(isMovingBall);
+
+function pocketBall(w,b,p){
+  b.on=false;
+  if (w.rec){ w.rec.pocketed.push({n:b.n, pocket:p.id, dist: b.hit ? Math.hypot(b.x-b.hx,b.y-b.hy) : 0, cush:b.cush}); if (b.n===0) w.rec.scratch=true; }
+  if (!w.sim) w.sinks.push({n:b.n, x:b.x, y:b.y, p, t:0});
+  b.vx=b.vy=b.wx=b.wy=b.wz=0;
+  if (w.hooks) w.hooks.pocket();
+}
+
+// ---- one fixed physics step: event-driven CCD inside the step, then friction ----
+function stepWorld(w,dt){
+  const B=w.balls, n=B.length; let rem=dt;
+  for (let guard=0; guard<200 && rem>1e-12; guard++){
+    let tMin=rem, ev=null;
+    for (let i=0;i<n;i++){
+      const a=B[i]; if (!a.on) continue; const am = a.vx!==0||a.vy!==0;
+      for (let j=i+1;j<n;j++){
+        const b=B[j]; if (!b.on || (!am && b.vx===0 && b.vy===0)) continue;
+        const t=toiBB(a,b,tMin); if (t!==null && t<=tMin){ tMin=t; ev={k:0,a,b}; }
+      }
+      if (am) for (const s of SEGS){ const h=toiSeg(a,s,tMin); if (h && h.t<=tMin){ tMin=h.t; ev={k:1,a,s,nx:h.nx,ny:h.ny}; } }
+    }
+    if (tMin>0) for (const b of B) if (b.on){ b.x+=b.vx*tMin; b.y+=b.vy*tMin; }
+    rem-=tMin;
+    if (!ev) break;
+    if (ev.k===0) collideBB(w,ev.a,ev.b); else collideCush(w,ev.a,ev.s,ev.nx,ev.ny);
+  }
+  if (rem>0) for (const b of B) if (b.on){ b.x+=b.vx*rem; b.y+=b.vy*rem; }
+  w.steps++;
+  for (const b of B){
+    if (!b.on) continue;
+    if (b.ori && !w.sim) rotateOri(b,dt);
+    cloth(b,dt);
+    if (b.ori && !w.sim && w.steps%120===0) orthoN(b.ori);
+    for (const p of POCKETS){ const dx=b.x-p.x, dy=b.y-p.y; if (dx*dx+dy*dy < p.r*p.r){ pocketBall(w,b,p); break; } }
+    if (b.on && (b.x<-0.07||b.x>P.L+0.07||b.y<-0.07||b.y>P.W+0.07)){
+      let bp=POCKETS[0], bd=1e9; for (const p of POCKETS){ const d=Math.hypot(b.x-p.x,b.y-p.y); if (d<bd){ bd=d; bp=p; } }
+      pocketBall(w,b,bp);
+    }
+  }
+}
+
+// ---- cue strike: tip offset (a = right english, b = top/bottom) in ball radii, elevation in degrees ----
+function strike(ball, angle, V, a, b, elevDeg){
+  const R=P.R, th=elevDeg*Math.PI/180, fx=Math.cos(angle), fy=Math.sin(angle);
+  const dx=Math.cos(th)*fx, dy=Math.cos(th)*fy, dz=Math.sin(th);     // cue direction (z = into table)
+  const sx=-fy, sy=fx;                                                 // shooter's right (horizontal)
+  let ux=dz*sy, uy=-dz*sx, uz=-(dx*sy-dy*sx);                          // "up" on the ball face (= -(d x s))
+  const c=Math.sqrt(Math.max(0,1-a*a-b*b));
+  const px=R*(-dx*c+sx*a+ux*b), py=R*(-dy*c+sy*a+uy*b), pz=R*(-dz*c+uz*b);
+  const k=5*V/(2*R*R);
+  ball.wx=k*(py*dz-pz*dy); ball.wy=k*(pz*dx-px*dz); ball.wz=k*(px*dy-py*dx);
+  const sq=-a*P.SQUIRT, cs=Math.cos(sq), sn=Math.sin(sq);
+  ball.vx=V*(dx*cs-dy*sn); ball.vy=V*(dx*sn+dy*cs);
+}
+
+function cloneWorld(w){
+  return {balls:w.balls.map(b=>({n:b.n,x:b.x,y:b.y,vx:0,vy:0,wx:0,wy:0,wz:0,on:b.on,ori:null,cush:0,hit:false,hx:0,hy:0})),
+          rec:newRec(), sinks:null, hooks:null, sim:true, steps:0};
+}
+function simulate(w, cuePos, shot){
+  const s=cloneWorld(w), cue=s.balls[0];
+  if (cuePos){ cue.x=cuePos.x; cue.y=cuePos.y; cue.on=true; }
+  strike(cue, shot.angle, shot.V, shot.a||0, shot.b||0, shot.elev||0);
+  for (let i=0; i<240*14 && anyMoving(s); i++) stepWorld(s, P.DT);
+  return s;
+}
+function castRay(w,x,y,dx,dy){
+  const probe={x,y,vx:dx,vy:dy}; let best={t:10,ball:null,nx:0,ny:0};
+  for (const b of w.balls){ if (!b.on||b.n===0) continue; const t=toiBB(probe,b,best.t); if (t!==null && t<best.t) best={t,ball:b}; }
+  for (const s of SEGS){ const h=toiSeg(probe,s,best.t); if (h && h.t<best.t) best={t:h.t,ball:null,nx:h.nx,ny:h.ny}; }
+  return best;
+}
+
+// ============================ 5. RULES (WPA 8-ball) ============================
+function isCleared(w,g){ return !!g && !w.balls.some(b=>b.on && groupOf(b.n)===g); }
+function legalTargets(w,g,cleared){
+  const out=[];
+  for (const b of w.balls){ if (!b.on||b.n===0) continue;
+    if (!g){ if (b.n!==8) out.push(b); } else if (cleared){ if (b.n===8) out.push(b); } else if (groupOf(b.n)===g) out.push(b); }
+  return out;
+}
+const lowestOn = w => { let m=99; for (const b of w.balls) if (b.on && b.n>0 && b.n<m) m=b.n; return m; };
+function shooterTargets(w,groups,p){
+  if (G.mode==='9'){ const l=lowestOn(w); return {targets: l<99 ? [w.balls[l]] : [], cleared:false}; }   // 9-ball: only the lowest ball on the table is legal
+  const g=groups[p], cl=isCleared(w,g); return {targets:legalTargets(w,g,cl), cleared:cl}; }
+
+// s = {groups, shooter, isBreak, cleared, called}
+// WPA 9-ball (v3.0): the cue must hit the lowest-numbered ball first; any legal pot keeps the turn; the 9 potted legally wins (on the break or via a
+// combo too); a foul (no hit, wrong ball first, scratch, no rail after contact, dead break) gives the opponent ball in hand anywhere; a 9 potted on a foul is re-spotted.
+function evaluateShot9(s, rec){
+  const objPot = rec.pocketed.filter(p=>p.n!==0), nine = objPot.find(p=>p.n===9);
+  const r = {foul:false, reason:'', win:false, lose:false, cont:false, assign:null, respot8:false, respot:0, rerack:false};
+  const low = s.lowest || lowestOn(G.world);
+  if (rec.firstHit<0){ r.foul=true; r.reason='NO BALL HIT'; }
+  else if (rec.firstHit!==low){ r.foul=true; r.reason='HIT THE '+rec.firstHit+' BEFORE THE '+low; }
+  if (!r.foul && objPot.length===0 && !rec.railAfter && !(s.isBreak && rec.railBalls.size>=4)){ r.foul=true; r.reason='NO RAIL AFTER CONTACT'; }
+  if (s.isBreak && !r.foul && objPot.length===0 && rec.railBalls.size<4){ r.foul=true; r.reason='ILLEGAL BREAK'; }
+  if (rec.scratch){ r.foul=true; r.reason = s.isBreak ? 'SCRATCH ON THE BREAK' : 'SCRATCH'; }
+  if (nine){ if (!r.foul){ r.win=true; return r; } r.respot=9; }   // v3.2: the 9 potted legally wins (break, combo or direct); on a foul it is re-spotted
+  r.cont = !r.foul && objPot.length>0;
+  return r;
+}
+function evaluateShot(s, rec){
+  if (G.mode==='9') return evaluateShot9(s, rec);
+  const objPot = rec.pocketed.filter(p=>p.n!==0), eight = objPot.find(p=>p.n===8);
+  const r = {foul:false, reason:'', win:false, lose:false, cont:false, assign:null, respot8:false, rerack:false};
+  const g = s.groups[s.shooter];
+  if (s.isBreak){
+    if (rec.scratch){ r.foul=true; r.reason='SCRATCH ON THE BREAK'; }
+    if (eight) r.respot8 = true;
+    const legal = objPot.length>0 || rec.railBalls.size>=4;
+    if (!legal){ r.rerack=true; r.reason = r.foul ? 'SCRATCH ON AN ILLEGAL BREAK' : 'ILLEGAL BREAK'; return r; }
+    if (!r.foul && objPot.length>0) r.cont=true;
+    return r;
+  }
+  if (rec.firstHit<0){ r.foul=true; r.reason='NO BALL HIT'; }
+  else if (!g){ if (rec.firstHit===8){ r.foul=true; r.reason='HIT THE 8 FIRST'; } }
+  else if (s.cleared ? rec.firstHit!==8 : groupOf(rec.firstHit)!==g){ r.foul=true; r.reason='WRONG BALL HIT FIRST'; }
+  if (!r.foul && objPot.length===0 && !rec.railAfter){ r.foul=true; r.reason='NO RAIL AFTER CONTACT'; }
+  if (rec.scratch){ r.foul=true; r.reason='SCRATCH'; }
+  if (eight){
+    if (!g || !s.cleared){ r.lose=true; r.reason='8-BALL POCKETED EARLY'; }
+    else if (r.foul){ r.lose=true; r.reason='FOUL ON THE 8-BALL ('+r.reason+')'; }
+    else if (eight.pocket!==s.called){ r.lose=true; r.reason='8-BALL IN THE WRONG POCKET'; }
+    else r.win=true;
+    return r;
+  }
+  if (r.foul) return r;
+  if (!g){ if (objPot.length){ r.assign=groupOf(objPot[0].n); r.cont=true; } }
+  else r.cont = objPot.some(p=>groupOf(p.n)===g);
+  return r;
+}
+
+// ============================ 6. AI ============================
+const DIFFS = [
+  {name:'EASY',   aimErr:1.3,  pwrErr:0.12,  topN:3, spins:[0],            powers:[1.3],              pos:0,   banks:false, guideObj:150, guideCue:90},
+  {name:'MEDIUM', aimErr:0.5,  pwrErr:0.06,  topN:5, spins:[0,0.25],       powers:[1.1,1.6],          pos:0.6, banks:false, guideObj:85,  guideCue:50},
+  {name:'HARD',   aimErr:0.2,  pwrErr:0.035, topN:7, spins:[-0.3,0,0.3],   powers:[1.0,1.5,2.2],      pos:1.0, banks:true,  guideObj:45,  guideCue:25},
+  {name:'PRO',    aimErr:0.07, pwrErr:0.015, topN:9, spins:[-0.35,0,0.3],  powers:[0.95,1.3,1.8,2.6], pos:1.4, banks:true,  guideObj:26,  guideCue:0},
+];
+function segDist(ax,ay,bx,by,px,py){
+  const dx=bx-ax, dy=by-ay, l2=dx*dx+dy*dy; let t=l2>0?((px-ax)*dx+(py-ay)*dy)/l2:0; t=clamp(t,0,1);
+  return Math.hypot(ax+dx*t-px, ay+dy*t-py);
+}
+function geomShot(w,cx,cy,T,pk,ax,ay,mult,bank){
+  const R=P.R; let ux=ax-T.x, uy=ay-T.y; const dTP=Math.hypot(ux,uy); if (dTP<1e-6) return null; ux/=dTP; uy/=dTP;
+  const gx=T.x-ux*2*R, gy=T.y-uy*2*R;
+  if (gx<R*0.9||gx>P.L-R*0.9||gy<R*0.9||gy>P.W-R*0.9) return null;
+  let vx=gx-cx, vy=gy-cy; const dCT=Math.hypot(vx,vy); if (dCT<1e-4) return null; vx/=dCT; vy/=dCT;
+  const cosC=vx*ux+vy*uy; if (cosC<0.21) return null;
+  let pf=1;
+  if (!bank){
+    const ca=-(ux*pk.bis[0]+uy*pk.bis[1]);
+    if (pk.type==='side'){ if (ca<0.6) return null; pf=Math.sqrt((ca-0.6)/0.4)*0.9+0.1; }
+    else { if (ca<0.45) return null; pf=0.55+0.45*Math.min(1,(ca-0.45)/0.4); }
+  }
+  for (const b of w.balls){
+    if (!b.on||b===T||b.n===0) continue;
+    if (segDist(cx,cy,gx,gy,b.x,b.y) < 2*R-1e-4) return null;
+    if (!bank && segDist(T.x,T.y,ax,ay,b.x,b.y) < 2*R-1e-4) return null;
+  }
+  return {T, pk, angle:Math.atan2(vy,vx), cosC, dCT, dTP, bank:!!bank,
+          score:Math.pow(cosC,1.5)*Math.exp(-0.3*dCT-0.55*dTP)*pf*mult};
+}
+const BANK_RAILS = [
+  {m:(x,y)=>[x, 2*P.R-y],        skip:[0,1,2]},
+  {m:(x,y)=>[x, 2*(P.W-P.R)-y],  skip:[3,4,5]},
+  {m:(x,y)=>[2*P.R-x, y],        skip:[0,3]},
+  {m:(x,y)=>[2*(P.L-P.R)-x, y],  skip:[2,5]},
+];
+function geomShots(w,cx,cy,targets,banks){
+  const res=[];
+  for (const T of targets) for (const pk of POCKETS){
+    const s=geomShot(w,cx,cy,T,pk,pk.ax,pk.ay,1,false); if (s) res.push(s);
+    if (banks) for (const r of BANK_RAILS){ if (r.skip.includes(pk.id)) continue; const [mx,my]=r.m(pk.ax,pk.ay); const s2=geomShot(w,cx,cy,T,pk,mx,my,0.45,true); if (s2) res.push(s2); }
+  }
+  return res;
+}
+function bestGeom(w,cx,cy,targets){ let b=0; for (const s of geomShots(w,cx,cy,targets,false)) b=Math.max(b,s.score); return b; }
+function estSpeed(sh){
+  const vr=Math.sqrt(2*P.MU_R*P.G*(sh.dTP+0.25)), vo=vr*1.4*1.05;
+  const cueAt=vo/Math.max(0.25,sh.cosC)/((1+P.E_BB)/2);
+  return Math.min(P.VMAX*0.75, cueAt*(sh.dCT>0.4?1/0.78:1/0.9)+0.1);
+}
+function validCuePos(w,x,y,kitchen){
+  const R=P.R;
+  if (x<R+0.002||x>P.L-R-0.002||y<R+0.002||y>P.W-R-0.002) return false;
+  if (kitchen && x>P.L/4) return false;
+  for (const b of w.balls){ if (!b.on||b.n===0) continue; if (Math.hypot(b.x-x,b.y-y)<2*R+0.002) return false; }
+  return true;
+}
+function findFreeSpot(w,x,y,kitchen){
+  if (validCuePos(w,x,y,kitchen)) return {x,y};
+  for (let r=0.01;r<1.5;r+=0.01) for (let a=0;a<Math.PI*2;a+=0.3){ const px=x+Math.cos(a)*r, py=y+Math.sin(a)*r; if (validCuePos(w,px,py,kitchen)) return {x:px,y:py}; }
+  return {x,y};
+}
+function aiPlaceCue(w,me){
+  const {targets}=shooterTargets(w,G.groups,me); let best=null, bs=-1;
+  for (const T of targets) for (const pk of POCKETS){
+    let ux=pk.ax-T.x, uy=pk.ay-T.y; const l=Math.hypot(ux,uy); ux/=l; uy/=l;
+    const gx=T.x-ux*2*P.R, gy=T.y-uy*2*P.R;
+    for (const dist of [0.2,0.35,0.55]) for (const phi of [0,0.3,-0.3]){
+      const c=Math.cos(phi), s=Math.sin(phi), dx=ux*c-uy*s, dy=ux*s+uy*c, x=gx-dx*dist, y=gy-dy*dist;
+      if (!validCuePos(w,x,y,false)) continue;
+      const sh=geomShot(w,x,y,T,pk,pk.ax,pk.ay,1,false); if (!sh) continue;
+      if (sh.score>bs){ bs=sh.score; best={x,y}; }
+    }
+  }
+  const cue=w.balls[0], p=best || findFreeSpot(w,P.L/4,P.W/2,false);
+  cue.x=p.x; cue.y=p.y; cue.on=true; cue.vx=cue.vy=cue.wx=cue.wy=cue.wz=0;
+}
+function* aiPlan(){
+  const D=DIFFS[Settings.diff], w=G.world, me=G.turn, opp=1-me, cue=w.balls[0];
+  yield;
+  if (G.isBreak){
+    const p=findFreeSpot(w,P.L*0.2,P.W/2+(Math.random()-0.5)*0.35,true); cue.x=p.x; cue.y=p.y; cue.on=true;
+    let apex=null, bd=1e9; for (const b of w.balls){ if (!b.on||b.n===0) continue; const d=Math.hypot(b.x-P.L*0.75,b.y-P.W/2); if (d<bd){ bd=d; apex=b; } }
+    return {angle:Math.atan2(apex.y-cue.y, apex.x-cue.x), V:P.VMAX*(0.88+0.1*Math.random()), a:0, b:-0.05, elev:0, called:-1, brk:true};
+  }
+  if (G.ballInHand){ aiPlaceCue(w,me); yield; }
+  // 9-ball: now and then Afek goes for a combo on the 9 (lowest ball -> 9 -> pocket). A successful combo on the 9 wins the game.
+  if (G.mode==='9' && w.balls[9].on && lowestOn(w)!==9 && Math.random()<0.05+0.05*Settings.diff){
+    const T1=w.balls[lowestOn(w)], N=w.balls[9], R=P.R;
+    for (const pk of POCKETS){
+      let ux=pk.ax-N.x, uy=pk.ay-N.y; const dn=Math.hypot(ux,uy)||1; ux/=dn; uy/=dn;
+      const gx=N.x-ux*2*R, gy=N.y-uy*2*R; let vx=gx-T1.x, vy=gy-T1.y; const d1=Math.hypot(vx,vy); if (d1<2*R) continue; vx/=d1; vy/=d1;
+      const hx=T1.x-vx*2*R, hy=T1.y-vy*2*R; let cx=hx-cue.x, cy=hy-cue.y; const dc=Math.hypot(cx,cy); if (dc<1e-3) continue; cx/=dc; cy/=dc;
+      if (cx*vx+cy*vy<0.5) continue;
+      for (const V of [1.6,2.4,3.2]){
+        const shot={angle:Math.atan2(cy,cx), V, a:0, b:0, elev:0, called:-1};
+        const sm=simulate(w,null,shot), out=evaluateShot({groups:G.groups, shooter:me, isBreak:false, cleared:false, called:-1}, sm.rec);
+        yield;
+        if (!out.foul && sm.rec.pocketed.some(q=>q.n===9)) return shot;
+      }
+    }
+  }
+  const {targets, cleared}=shooterTargets(w,G.groups,me);
+  let shots=geomShots(w,cue.x,cue.y,targets,D.banks).sort((a,b)=>b.score-a.score).slice(0,D.topN);
+  let best=null, bestScore=-1e9;
+  for (const sh of shots){
+    const v0=estSpeed(sh);
+    for (const pm of D.powers) for (const spin of D.spins){
+      const shot={angle:sh.angle, V:clamp(v0*pm,0.3,P.VMAX), a:0, b:spin, elev:0, called:sh.pk.id};
+      const s=simulate(w,null,shot);
+      const out=evaluateShot({groups:G.groups, shooter:me, isBreak:false, cleared, called:sh.pk.id}, s.rec);
+      yield;
+      if (out.lose||out.foul) continue;
+      let score;
+      if (out.win) score=1000;
+      else {
+        if (!s.rec.pocketed.some(p=>p.n===sh.T.n) || !out.cont) continue;
+        const ng=G.groups.slice(); if (out.assign){ ng[me]=out.assign; ng[opp]=otherGroup(out.assign); }
+        const cs=s.balls[0], nt=shooterTargets(s,ng,me);
+        const next = cs.on ? bestGeom(s,cs.x,cs.y,nt.targets) : 0;
+        score = 1 + sh.score*2 + D.pos*next*3 + (nt.targets.length===0 ? 0.5 : 0);
+      }
+      if (score>bestScore){ bestScore=score; best=shot; }
+    }
+    if (bestScore>=1000) break;
+  }
+  if (best) return best;
+  // ---- safety search ----
+  let sb=null, ss=-1e9;
+  for (const T of targets){
+    const base=Math.atan2(T.y-cue.y,T.x-cue.x), d=Math.hypot(T.x-cue.x,T.y-cue.y), off=Math.asin(Math.min(1,1.5*P.R/Math.max(d,1e-3)));
+    for (const da of [0,off,-off]) for (const V of [0.9,1.5,2.4]){
+      const shot={angle:base+da, V, a:0, b:0, elev:0, called:-1};
+      const s=simulate(w,null,shot);
+      const out=evaluateShot({groups:G.groups, shooter:me, isBreak:false, cleared, called:-1}, s.rec);
+      yield;
+      if (out.foul||out.lose) continue;
+      const ng=G.groups.slice(); if (out.assign){ ng[me]=out.assign; ng[opp]=otherGroup(out.assign); }
+      const cs=s.balls[0], ob=bestGeom(s,cs.x,cs.y,shooterTargets(s,ng,opp).targets);
+      const sc=-ob*3+(out.cont?2:0)+Math.random()*0.01;
+      if (sc>ss){ ss=sc; sb=shot; }
+    }
+  }
+  if (sb){ sb.safety=true; return sb; }
+  let T=targets[0], bd=1e9; for (const t of targets){ const d=Math.hypot(t.x-cue.x,t.y-cue.y); if (d<bd){ bd=d; T=t; } }
+  return {angle:T?Math.atan2(T.y-cue.y,T.x-cue.x):0, V:2.5, a:0, b:0, elev:0, called:-1, safety:true};
+}
+
+// ============================ 7. HAVIT FACE SPRITE (front view: title, pop-ups, wall portrait) ============================
+// Hand-built pixel-art likeness of Havit (drawn from the user's reference photo): curly black hair,
+// thick dark brows, round thin silver glasses, full black beard + moustache, tan skin, small silver
+// hoop earrings. Wardrobe = pro pool-player outfit: black pinstriped waistcoat with gold piping,
+// white shirt (collar + sleeves), red bow tie, gold pocket square, gold buttons.
+// The sprite is defined on a 64x64 "design grid" and rasterised at any size, per expression.
+const HV = {
+  skin:[201,142,98], skinS:[168,113,74], skinD:[132,84,56], skinH:[226,174,132],
+  hair:[20,14,16], hairH:[62,48,54], beard:[24,18,18], beardH:[58,46,46], brow:[18,12,12],
+  frame:[92,94,108], frameD:[46,48,60], lens:[232,226,238], eyeW:[236,232,226], pupil:[38,24,18],
+  lip:[178,100,96], lipD:[112,56,56], teeth:[246,246,240], mouth:[48,16,20],
+  vest:[24,24,32], vestS:[44,44,60], vestH:[62,62,82], shirt:[242,242,238], shirtS:[198,198,210],
+  bow:[206,32,42], bowD:[128,16,24], gold:[236,188,76], goldD:[164,110,26], silver:[210,214,224]
+};
+function hairTex(x,y,base,hi,curly){
+  const v = curly ? Math.sin(x*1.7+Math.sin(y*1.2)*2.2)*Math.sin(y*1.6+Math.sin(x*0.9)*2.0)
+                  : Math.sin(x*3.1+y*0.7)*Math.sin(y*2.3-x*0.4);
+  return v > (curly?0.45:0.6) ? hi : base;
+}
+function havitSuit(x,y,ax,hl){
+  if (ax<1.3 && Math.abs(y-52.4)<1.4) return HV.bowD;                                   // bow-tie knot
+  if (ax<5.8 && Math.abs(y-52.4) < ax*0.45+0.7) return ax>4.6 ? HV.bowD : HV.bow;        // bow-tie wings
+  if (ax>=1 && ax<5.4 && y>=47.6 && y<49.6+(ax-1)*0.35) return HV.shirt;                 // collar
+  const vh = 6.8-(y-49)*0.42;                                                            // V opening half-width
+  if (y>=47 && ax<vh){ if (ax<0.35) return HV.shirtS; if ((Math.abs(y-56)<0.6||Math.abs(y-60.5)<0.6) && ax<0.8) return HV.shirtS; return HV.shirt; }
+  if (y>=47 && ax<vh+hl*1.2) return HV.gold;                                             // gold piping
+  const sl = 23+(y-48)*0.35;
+  if (ax>sl) return x>32 ? HV.shirtS : HV.shirt;                                         // shirt sleeves
+  if (x>40.8 && x<45.4 && ((y>54.6 && y<56) || (y>53.0 && y<=54.6 && (Math.abs(x-42)<(y-53.0)*0.7 || Math.abs(x-44.2)<(y-53.0)*0.7)))) return y<54.6||x<42.5 ? HV.gold : HV.goldD; // pocket square
+  for (const by of [57,61.5]){ const bx=6.8-(by-49)*0.42+2.3; const d=Math.hypot(ax-bx,y-by); if (d<1.0) return y<by ? HV.gold : HV.goldD; }
+  if (ax<vh+2.4) return HV.vestH;                                                        // satin sheen at the V
+  if ((x%3.4) < hl*0.55) return HV.vestS;                                                // pinstripes
+  if (ax>sl-1.4) return HV.vestH;                                                        // armhole edge
+  return HV.vest;
+}
+function chainAt(ax,y,top,sag,half,hl){ const t=ax/half; if (t>1||y<top) return false; return Math.abs(y-(top+sag*(1-t*t)))<0.38+hl*0.15; }
+function havitFace(x,y,ex,open,blink,hl){
+  const ax=Math.abs(x-32), sx=x<32?x:64-x, mx=x-32;
+  if (y>50.2 && chainAt(ax,y,50.4,9.6,7.2,hl)) return (((x+y)|0)&1)?HV.silver:[150,154,168];     // silver chain necklace (from the reference photo)
+  const E=(cx,cy,rx,ry)=>((x-cx)/rx)**2+((y-cy)/ry)**2;
+  const Es=(cx,cy,rx,ry)=>((sx-cx)/rx)**2+((y-cy)/ry)**2;
+  const lift = ex==='happy'?0.8 : ex==='wow'?1.8 : 0;
+  // eyes
+  const eyeRy = ex==='wow'?1.6:1.15;
+  if (Es(26,32,2.8,eyeRy+0.5)<1){
+    if (blink) return Math.abs(y-32.2)<hl ? HV.brow : HV.skin;
+    if (ex!=='wow' && y<31.3) return HV.skinS;
+    if (Es(26.3,32.1,1.15,1.15)<1) return HV.pupil;
+    if (Es(26,32,2.6,eyeRy)<1) return HV.eyeW;
+  }
+  // brows
+  { const t=(sx-21.3)/8.4; if (t>=0 && t<=1){ const yc=25.0-lift+(ex==='sad' ? 0.6-t*1.6 : -0.4*Math.sin(t*Math.PI)); if (Math.abs(y-yc)<1.0+(1-t)*0.25+hl*0.3) return HV.brow; } }
+  // mouth
+  if (ex==='wow'){ const e=E(32,42.6,2.1,2.5); if (e<1) return HV.mouth; if (e<1.7) return HV.lip; }
+  else if (ex==='happy'){
+    const yc=41.4-0.07*mx*mx, h=open?2.4:1.5;
+    if (ax<4.2 && y>=yc && y<yc+h) return y<yc+0.8 ? HV.teeth : HV.mouth;
+    if (ax<3.6 && y>=yc+h && y<yc+h+1.0) return HV.lip;
+  } else {
+    const yc = ex==='sad' ? 41.2+0.07*mx*mx : 41.6;
+    if (open && E(32,42.3,2.4,1.2)<1) return HV.mouth;
+    if (ax<3.3 && Math.abs(y-yc)<0.45+hl*0.2) return HV.lipD;
+    if (E(32,yc+1.0,3.2,0.9)<1) return HV.lip;
+  }
+  // earrings + ears (in front of the beard's edge)
+  if (Math.abs(Math.hypot(sx-18.6,y-35.6)-1.15)<hl*0.8 && y>35.2) return HV.silver;
+  if (Es(18.4,31.6,2.4,3.7)<1) return Es(18.8,31.6,1.1,2.2)<1 ? HV.skinS : HV.skin;
+  // moustache & beard
+  if (E(32,39.9,6.0,1.9)<1 && y>38.4) return hairTex(x,y,HV.beard,HV.beardH,false);
+  if (E(32,33.6,14.6,17.2)<1 && y > (ax<11 ? 33.0+(11-ax)*0.4 : 30.6)) return hairTex(x,y,HV.beard,HV.beardH,false);   // full rounded beard (v2.3: fuller, runs lower)
+  // nose
+  if (y>=37.3 && y<38.5 && ax>0.7 && ax<2.5) return HV.skinD;
+  if (x>32.6 && x<34 && y>31 && y<38 && x-32.6<(y-31)*0.2+0.4) return HV.skinS;
+  if (E(31.6,36.6,1.0,0.8)<1) return HV.skinH;
+  // curly hair
+  const ang=Math.atan2(y-24,x-32), bump=1+0.07*Math.sin(ang*11+0.5)+0.04*Math.sin(ang*23);
+  const inFace=E(32,30,13.0,15.5)<1;
+  if (E(32,20.6,17.4*bump,13.6*bump)<1 && y<31 && (!inFace || y<20.8+0.03*mx*mx)) return hairTex(x,y,HV.hair,HV.hairH,true);
+  // skin
+  if (inFace){ if (mx>6.5+(y-30)*0.12) return HV.skinS; if (E(27.5,22,4.5,2.2)<1) return HV.skinH; return HV.skin; }
+  if (ax<5.6 && y>40 && y<52) return HV.skinS;                                           // neck
+  if (E(32,75,31.5,27)<1 && y>46.5) return havitSuit(x,y,ax,hl);
+  return null;
+}
+function havitPixel(x,y,ex,open,blink,lw){
+  const hl=lw*0.6, gl=Math.max(0.34,lw*0.42), ax=Math.abs(x-32), sx=x<32?x:64-x;
+  const dl=Math.hypot(sx-26,y-31.2);
+  if (Math.abs(dl-5.2)<gl) return y<31.2 ? HV.frame : HV.frameD;                         // round frames
+  if (ax<1.6 && Math.abs(y-29.6)<gl) return HV.frame;                                    // bridge
+  if (sx>=19.3 && sx<=21.2 && Math.abs(y-30)<gl*0.9) return HV.frameD;                   // temples
+  const c=havitFace(x,y,ex,open,blink,hl);
+  if (c && dl<5.2) return [c[0]+(HV.lens[0]-c[0])*0.16, c[1]+(HV.lens[1]-c[1])*0.16, c[2]+(HV.lens[2]-c[2])*0.16];
+  return c;
+}
+const HAVIT_CACHE = new Map();
+function makeHavit(size, ex='neutral', open=false, blink=false){
+  const key=size+'|'+ex+'|'+open+'|'+blink; if (HAVIT_CACHE.has(key)) return HAVIT_CACHE.get(key);
+  const k=64/size, lw=Math.max(1,k), data=new Uint32Array(size*size);
+  for (let y=0;y<size;y++) for (let x=0;x<size;x++){ const c=havitPixel((x+0.5)*k,(y+0.5)*k,ex,open,blink,lw); if (c) data[y*size+x]=pack(c[0]|0,c[1]|0,c[2]|0); }
+  const out=data.slice();
+  for (let y=0;y<size;y++) for (let x=0;x<size;x++){
+    if (data[y*size+x]) continue;
+    if ((x>0&&data[y*size+x-1])||(x<size-1&&data[y*size+x+1])||(y>0&&data[(y-1)*size+x])||(y<size-1&&data[(y+1)*size+x])) out[y*size+x]=COL.ink;
+  }
+  const img={w:size,h:size,data:out}; HAVIT_CACHE.set(key,img); return img;
+}
+// ---- AFEK FACE SPRITE (the rival; drawn from the user's reference photo) ----
+// Dark, messy, wavy hair with a heavy fringe swept to the right; thick flat dark brows; heavy-lidded
+// brown eyes with soft bags; straight nose; drooping moustache, small soul patch and light jaw / neck
+// stubble; fair olive skin; no glasses, no earrings. Wardrobe: black dress shirt open at the collar,
+// charcoal waistcoat with silver piping, slim silver tie, silver watch chain.
+// Same 64x64 design grid and expressions as Havit (neutral / happy / sad / wow).
+const AF = {
+  skin:[224,178,142], skinS:[190,142,110], skinD:[150,102,76], skinH:[242,200,166],
+  hair:[32,22,20], hairH:[80,58,46], stub:[78,56,50], mus:[34,24,22], musH:[66,50,44], brow:[26,17,15],
+  eyeW:[238,232,226], iris:[98,58,36], pupil:[30,18,14], lash:[42,26,22],
+  lip:[184,108,102], lipD:[120,64,62], teeth:[246,246,240], mouth:[52,18,22],
+  shirt:[36,36,46], shirtS:[24,24,32], shirtH:[78,78,96],
+  vest:[66,68,84], vestS:[50,52,66], vestH:[98,100,120], vestD:[38,40,52],
+  tie:[196,200,212], tieS:[142,146,164], silver:[214,218,228], silverD:[132,136,152]
+};
+function hairWave(x,y){ return Math.sin(x*0.5+y*0.42+Math.sin(y*0.5)*1.5) > 0.5; }            // broad wavy locks (v2.4: was a tight curl pattern)
+function afekSuit(x,y,ax,hl){
+  if (chainAt(ax,y,46.8,10.4,6.9,hl)) return (((x+y)|0)&1)?AF.silver:AF.silverD;                   // silver chain necklace (from the photos)
+  const vS=5.6-(y-46.8)*0.95;                                                             // open-collar V of skin
+  if (y<53.2 && ax<vS) return (ax>vS-1.1 && y>49) ? AF.skinD : AF.skinS;
+  if (y<54.4 && ax<vS+1.7) return ax<vS+0.7 ? AF.shirtH : AF.shirt;                      // collar flaps
+  if (y>=51.2 && y<54 && ax<1.6-Math.abs(y-52.6)*0.35) return AF.tieS;                    // tie knot
+  if (y>=54 && ax<1.35+(y-54)*0.1) return (((x+y)*0.9|0)%3===0) ? AF.tieS : AF.tie;       // slim silver tie
+  const vh=6.2-(y-50.5)*0.34, sl=23+(y-48)*0.35;
+  if (ax>sl) return x>32 ? AF.shirtS : AF.shirt;                                          // black shirt sleeves
+  if (y>=50.5 && ax<vh) return AF.shirt;                                                  // shirt between the lapels
+  if (y>=50.5 && ax<vh+hl*1.15) return AF.silver;                                         // silver piping
+  if (ax<vh+2.3) return AF.vestH;
+  if (((x+y*1.3)%3.6)<hl*0.5) return AF.vestS;                                            // fine herringbone
+  if (ax>sl-1.4) return AF.vestH;
+  return AF.vest;
+}
+function afekFace(x,y,ex,open,blink,hl){
+  const ax=Math.abs(x-32), sx=x<32?x:64-x, mx=x-32;
+  const E=(cx,cy,rx,ry)=>((x-cx)/rx)**2+((y-cy)/ry)**2;
+  const Es=(cx,cy,rx,ry)=>((sx-cx)/rx)**2+((y-cy)/ry)**2;
+  const lift = ex==='happy'?0.5 : ex==='wow'?1.9 : 0;
+  const face=E(32,30,13.3,15.6), inFace=face<1;
+  // eyes: heavy upper lids, soft bags
+  const eyeRy = ex==='wow'?2.0:1.45;
+  if (Es(26.2,32.3,3.3,eyeRy+0.6)<1){
+    if (blink) return Math.abs(y-32.5)<hl ? AF.lash : AF.skinS;
+    const lidY = ex==='wow'?30.4:31.3;
+    if (y<lidY-0.5) return AF.lash;                                                       // upper lid line
+    if (y<lidY) return AF.skinD;
+    if (Es(26.5,32.5,0.8,0.8)<1) return AF.pupil;
+    if (Es(26.5,32.5,1.5,1.5)<1) return AF.iris;
+    if (Es(26.2,32.3,3.1,eyeRy+0.1)<1) return AF.eyeW;
+  }
+  if (inFace && Es(26.2,34.7,3.5,0.75)<1) return AF.skinS;                                // under-eye bags
+  // brows: thick, flat, slightly higher at the inner end
+  { const t=(sx-20.6)/9.6; if (t>=0 && t<=1){
+      const yc = ex==='sad' ? 28.6-t*1.5 : 28.3+0.8*(1-t)-0.5*Math.sin(t*Math.PI)-lift;
+      if (Math.abs(y-yc)<0.95+t*0.3+hl*0.15) return AF.brow; } }
+  // mouth
+  if (ex==='wow'){ const e=E(32,43.4,2.1,2.6); if (e<1) return AF.mouth; if (e<1.7) return AF.lip; }
+  else if (ex==='happy'){
+    const yc=42.5-0.06*mx*mx-(mx>0?mx*0.07:0), h=open?2.4:1.5;                             // smirk
+    if (ax<4.6 && y>=yc && y<yc+h) return y<yc+0.8 ? AF.teeth : AF.mouth;
+    if (ax<4 && y>=yc+h && y<yc+h+1.0) return AF.lip;
+  } else {
+    const yc = ex==='sad' ? 42.2+0.08*mx*mx : 42.3;
+    if (open && E(32,43.0,2.4,1.2)<1) return AF.mouth;
+    if (ax<3.6 && Math.abs(y-yc)<0.45+hl*0.2) return AF.lipD;
+    if (E(32,yc+1.15,3.1,0.95)<1) return AF.lip;
+  }
+  // sideburn, then ears (set a little out from the head)
+  if (sx>18.9 && sx<20.6 && y>27.5 && y<32.6) return AF.hair;
+  if (Es(17.9,31.9,2.5,3.9)<1) return Es(18.3,31.9,1.1,2.2)<1 ? AF.skinS : AF.skin;
+  // drooping moustache + soul patch
+  { const yc=39.7+0.052*ax*ax, th=0.95+0.6*Math.max(0,1-ax/6.2);
+    if (ax<6.2 && Math.abs(y-yc)<th && !(ax<0.5 && y>yc+0.4)) return hairWave(x*1.6,y*1.6)?AF.musH:AF.mus; }
+  if (y>=44.7 && y<48.2 && ax<3.9-(y-44.7)*0.45) return hairWave(x*1.5,y*1.5)?AF.musH:AF.mus;   // chin beard, separate from the moustache (French beard)
+  // nose
+  if (y>=37.2 && y<38.4 && ax>0.7 && ax<2.6) return AF.skinD;
+  if (x>32.6 && x<34.2 && y>30.5 && y<37.6 && x-32.6<(y-30.5)*0.22+0.4) return AF.skinS;
+  if (E(31.6,36.5,1.0,0.8)<1) return AF.skinH;
+  // fringe + hair
+  // textured forward fringe: ragged, longer on the right, sitting low on the forehead
+  const hairline = Math.min(26.4, 23.2+0.2*(x-24)) + 0.9*Math.sin(x*2.1)+0.5*Math.sin(x*4.7+1);
+  const ang=Math.atan2(y-24,x-32), bump=1+0.035*Math.sin(ang*6+0.5)+0.015*Math.sin(ang*13);
+  if ((E(32,21.6,15.4*bump,11.2*bump)<1 || E(32,15.0,13.4*bump,7.0*bump)<1) && y<31.2 && (!inFace || y<hairline)) return hairWave(x,y)?AF.hairH:AF.hair;
+  if (inFace && sx<21.8 && y>=24.5 && y<29.5 && (hairWave(x*2.2,y*2.2) || bayer(x,y)<0.2)) return AF.hair;                // faded sides: dithered short hair above the sideburn
+  // skin + light stubble along the jaw
+  if (inFace){
+    if (mx>6.5+(y-30)*0.12) return AF.skinS; if (E(27.5,22.5,4.5,2.2)<1) return AF.skinH; return AF.skin; }
+  if (y>46.8 && E(32,75,31.5,27)<1) return afekSuit(x,y,ax,hl);
+  if (ax<5.6 && y>40 && y<52) return AF.skinS;
+  return null;
+}
+function afekPixel(x,y,ex,open,blink,lw){ return afekFace(x,y,ex,open,blink,lw*0.6); }
+const AFEK_CACHE = new Map();
+function makeAfek(size, ex='neutral', open=false, blink=false){
+  const key=size+'|'+ex+'|'+open+'|'+blink; if (AFEK_CACHE.has(key)) return AFEK_CACHE.get(key);
+  const k=64/size, lw=Math.max(1,k), data=new Uint32Array(size*size);
+  for (let y=0;y<size;y++) for (let x=0;x<size;x++){ const c=afekPixel((x+0.5)*k,(y+0.5)*k,ex,open,blink,lw); if (c) data[y*size+x]=pack(c[0]|0,c[1]|0,c[2]|0); }
+  const out=data.slice();
+  for (let y=0;y<size;y++) for (let x=0;x<size;x++){
+    if (data[y*size+x]) continue;
+    if ((x>0&&data[y*size+x-1])||(x<size-1&&data[y*size+x+1])||(y>0&&data[(y-1)*size+x])||(y<size-1&&data[(y+1)*size+x])) out[y*size+x]=COL.ink;
+  }
+  const img={w:size,h:size,data:out}; AFEK_CACHE.set(key,img); return img;
+}
+function blit(img,x,y){ for (let j=0;j<img.h;j++) for (let i=0;i<img.w;i++){ const c=img.data[j*img.w+i]; if (!c) continue; const px=x+i, py=y+j; if (px<0||py<0||px>=VW||py>=VH) continue; TGT[py*VW+px]=c; } }
+function spotlight(x,y,w,h,hot){
+  for (let j=0;j<h;j++) for (let i=0;i<w;i++){
+    const d=Math.hypot((i-w/2)/(w/2),(j-h*0.42)/(h/2)), v=1-d*0.8+(bayer(x+i,y+j)-0.5)*0.25;
+    TGT[(y+j)*VW+x+i] = hot ? (v>0.62?0xff2a5a8a:v>0.35?COL.goldD:0xff1a2a5a) : (v>0.62?COL.steel:v>0.35?COL.slate:COL.navy);
+  }
+}
+
+
+// ============================ 8. COMMENTARY (speech bubble under Havit's avatar) ============================
+// Havit comments on the shots in Hebrew. The comment shows as a speech bubble under his portrait in the
+// top bar (v2.5; it used to be a big pop-up card). Lines are chosen in resolveShot():
+//   hard = an impressive shot by EITHER player;  pot = a legal pot by the shooter.
+// me = Havit's own pots; rival = Afek's pots (spoken by Havit). Entry = text, or [text, mood] (mood of Havit's face).
+const LINES = {
+  me:{
+    hard:['יואוווווו'],
+    pot:['וייאטנמי אמיתי','שלח לדונג את המכה','כן כן']
+  },
+  rival:{
+    hard:['יואוווווו'],
+    pot:[['סחתיין בלאד','good'],['איזה בולשיט אחי','bad']]
+  },
+  // Afek speaks in his own bubble under HIS portrait (v2.6). [text, mood of Afek's face]
+  afek:{
+    own:[['יואווווווו','good'],['מטורף אחי','good']],                          // Afek made a shot
+    pot:[['נוחבה','bad'],['חיזבאלון','bad'],['טוב אחי','neutral']],              // Havit made a shot
+    hard:[['טוב בלאד מה שתגיד','bad']],                                          // Havit made a hard shot
+    miss:[['צריך כחול אחי?','good'],['צריך כפפה אחי?','good'],['תחזור לאחמש בלאד','good']]   // Havit missed an easy shot
+  }
+};
+let lastLine='';
+function lineFor(key,vars,who='me'){
+  const pool=(LINES[who]||{})[key]; if (!pool||!pool.length) return null;
+  const txt=l=>Array.isArray(l)?l[0]:l;
+  let l=pick(pool); if (pool.length>1 && txt(l)===lastLine) l=pick(pool); lastLine=txt(l);
+  let t=txt(l); for (const k in vars) t=t.split('{'+k+'}').join(vars[k]);
+  return {t, m:Array.isArray(l)?l[1]:null};
+}
+// The bubble: pops in under the portrait, stays ~2.6 s (3 s for an impressive shot), pops out.
+const mkBubble = () => ({
+  cur:null, IN:0.28, OUT:0.25,
+  show(text,mood,hard){ if (!text) return; this.cur={text,mood,hard:!!hard,t:0,dur:this.IN+(hard?3.0:2.6)}; },
+  update(dt){ const c=this.cur; if (!c) return; c.t+=dt; if (c.t>c.dur+this.OUT) this.cur=null; },
+  clear(){ this.cur=null; }
+});
+const Cam = mkBubble(), ACam = mkBubble();       // Cam = Havit's bubble (left), ACam = Afek's bubble (right)
+// Random: an impressive shot always gets a comment, a normal pot about 2 times in 3.
+const Commentary = {
+  reset(){},
+  offer(key,vars,mood,opts={}){
+    const line=lineFor(key,vars,opts.who||'me'); if (!line) return false;
+    if (!opts.force && Math.random()>0.65) return false;
+    (opts.who==='afek'?ACam:Cam).show(line.t,line.m||mood,!!opts.hard); return true;
+  }
+};
+
+const easeOutBack = t => { const c1=1.70158, c3=c1+1; return 1+c3*Math.pow(t-1,3)+c1*Math.pow(t-1,2); };
+function renderCam(){ drawBubble(Cam,217,238); drawBubble(ACam,617,634); }
+function drawBubble(B,tailX,right){
+  const c=B.cur; if (!c) return;
+  const sc=2, tw=textW(c.text,sc), bw=tw+20, bh=24, IN=B.IN, OUT=B.OUT;
+  const k = c.t<IN ? easeOutBack(c.t/IN) : c.t>c.dur ? 1-Math.pow(clamp((c.t-c.dur)/OUT,0,1),3) : 1;
+  if (k<=0.05) return;
+  const bx=Math.max(6,right-bw), top=50, h=Math.max(3,Math.round(bh*Math.min(1.15,k))), by=top+(bh-h)/2|0;
+  const fill=c.hard?COL.goldL:COL.ivory, edge=c.hard?COL.gold:COL.ink;
+  if (c.hard) fillRect(bx-2,by-2,bw+4,h+4,COL.ink);
+  fillRect(bx+1,by,bw-2,h,fill); fillRect(bx,by+1,bw,h-2,fill);
+  fillRect(bx+1,by-1,bw-2,1,edge); fillRect(bx+1,by+h,bw-2,1,edge); fillRect(bx-1,by+1,1,h-2,edge); fillRect(bx+bw,by+1,1,h-2,edge);
+  pset(bx,by,edge); pset(bx+bw-1,by,edge); pset(bx,by+h-1,edge); pset(bx+bw-1,by+h-1,edge);
+  for (let i=0;i<5;i++){ fillRect(tailX-4+i,by-1-i,9-2*i,1,i===4?edge:fill); pset(tailX-5+i,by-1-i,edge); pset(tailX+5-i,by-1-i,edge); }   // tail pointing up at the portrait
+  fillRect(tailX-4,by-1,9,1,fill);
+  if (k>0.75){
+    text(c.text,bx+10,by+(h-(HEB_RE.test(c.text)?12:14))/2|0,c.hard?COL.uired:COL.ink,sc);
+    if (c.hard) for (const [sx_,sy_] of [[bx-6,by+2],[bx+bw+5,by+h-4],[bx+bw-8,by-6]]){ const f=((G.time*8)|0)&1?1:2; fillRect(sx_-f,sy_,2*f+1,1,COL.goldL); fillRect(sx_,sy_-f,1,2*f+1,COL.goldL); }
+  }
+}
+
+// ============================ 9. 3D ENGINE (software rasteriser) ============================
+// The 3D world is drawn by a small software renderer into a 320x200 colour buffer (R3) with a
+// depth buffer (ZB, stores 1/depth: bigger = nearer), then doubled into the 640x400 framebuffer.
+// Render frame: X = physics x, Y = physics y, Z = UP (metres above the felt).
+// v2.9 render quality: the 3D buffer is 320Q x 200Q. HIGH = Q 1.5 (480x300, ~2.5x the work), STANDARD = Q 1 (320x200 doubled, the old look).
+let Q=Settings.gfx?1.5:1, RW=320*Q, RH=200*Q, R3=new Uint32Array(RW*RH), ZB=new Float32Array(RW*RH), UPX, UPY;
+const NEAR=0.03;
+const CAM={x:0,y:0,z:1,fx:1,fy:0,fz:0,rx:0,ry:1,ux:0,uy:0,uz:1,F:270*Q,cx:RW/2,cy:RH/2};
+function applyQuality(){ Q=Settings.gfx?1.5:1; RW=320*Q; RH=200*Q; R3=new Uint32Array(RW*RH); ZB=new Float32Array(RW*RH); CAM.cx=RW/2; CAM.cy=RH/2;
+  UPX=Uint16Array.from({length:VW},(_,x)=>Math.min(RW-1,Math.floor(x*RW/VW))); UPY=Uint16Array.from({length:VH},(_,y)=>Math.min(RH-1,Math.floor(y*RH/VH))); }
+function setCam(px,py,pz,tx_,ty_,tz_,F,cy=100){       // F and cy are given in the old 320x200 pixel units and scaled by Q here
+  let fx=tx_-px, fy=ty_-py, fz=tz_-pz, l=Math.hypot(fx,fy,fz)||1; fx/=l; fy/=l; fz/=l;
+  let rx=-fy, ry=fx; l=Math.hypot(rx,ry)||1; rx/=l; ry/=l;              // horizontal "right" (shooter's right)
+  let ux=ry*fz, uy=-rx*fz, uz=rx*fy-ry*fx; if (uz<0){ ux=-ux; uy=-uy; uz=-uz; }   // up = r x f, made to point up
+  CAM.x=px; CAM.y=py; CAM.z=pz; CAM.fx=fx; CAM.fy=fy; CAM.fz=fz; CAM.rx=rx; CAM.ry=ry; CAM.ux=ux; CAM.uy=uy; CAM.uz=uz; CAM.F=F*Q; CAM.cy=cy*Q;
+}
+let Tx=0,Ty=0,Tz=0;
+function toCam(x,y,z){ const dx=x-CAM.x, dy=y-CAM.y, dz=z-CAM.z; Tx=dx*CAM.rx+dy*CAM.ry; Ty=dx*CAM.ux+dy*CAM.uy+dz*CAM.uz; Tz=dx*CAM.fx+dy*CAM.fy+dz*CAM.fz; }
+function proj(x,y,z){ toCam(x,y,z); if (Tz<NEAR) return null; const iz=1/Tz; return {x:CAM.cx+CAM.F*Tx*iz, y:CAM.cy-CAM.F*Ty*iz, iz, k:CAM.F*iz}; }
+// world-space ray direction through a 320x200 pixel position; its forward component is 1, so t == depth
+function rayDir(sx,sy){ const a=(sx-CAM.cx)/CAM.F, b=-(sy-CAM.cy)/CAM.F; return [CAM.fx+CAM.rx*a+CAM.ux*b, CAM.fy+CAM.ry*a+CAM.uy*b, CAM.fz+CAM.uz*b]; }
+function rayPlane(sx,sy,z){ const d=rayDir(sx,sy); if (d[2]>=-1e-6) return null; const t=(z-CAM.z)/d[2]; return {x:CAM.x+d[0]*t, y:CAM.y+d[1]*t, t}; }
+function raySphere(sx,sy,cx,cy,cz,r){
+  const d=rayDir(sx,sy), ox=CAM.x-cx, oy=CAM.y-cy, oz=CAM.z-cz;
+  const A=d[0]*d[0]+d[1]*d[1]+d[2]*d[2], B=d[0]*ox+d[1]*oy+d[2]*oz, Cc=ox*ox+oy*oy+oz*oz-r*r;
+  return B*B-A*Cc>=0 && B<0;
+}
+
+// ---- polygons: camera transform, near-plane clip, fan triangulation, perspective-correct raster ----
+function drawPoly(poly){
+  const v=poly.v, n=v.length/3, pts=[]; let anyIn=false;
+  for (let i=0;i<n;i++){ toCam(v[i*3],v[i*3+1],v[i*3+2]); pts.push([Tx,Ty,Tz,v[i*3],v[i*3+1],v[i*3+2]]); if (Tz>=NEAR) anyIn=true; }
+  if (!anyIn) return;
+  const out=[];
+  for (let i=0;i<n;i++){
+    const a=pts[i], b=pts[(i+1)%n], ain=a[2]>=NEAR, bin=b[2]>=NEAR;
+    if (ain) out.push(a);
+    if (ain!==bin){ const t=(NEAR-a[2])/(b[2]-a[2]); out.push(a.map((q,k)=>q+(b[k]-q)*t)); }
+  }
+  if (out.length<3) return;
+  const sv=out.map(p=>{ const iz=1/p[2]; return [CAM.cx+CAM.F*p[0]*iz, CAM.cy-CAM.F*p[1]*iz, iz, p[3]*iz, p[4]*iz, p[5]*iz]; });
+  let mnx=1e9,mxx=-1e9,mny=1e9,mxy=-1e9; for (const s of sv){ if (s[0]<mnx) mnx=s[0]; if (s[0]>mxx) mxx=s[0]; if (s[1]<mny) mny=s[1]; if (s[1]>mxy) mxy=s[1]; }
+  if (mxx<0||mnx>RW||mxy<0||mny>RH) return;
+  for (let i=1;i<sv.length-1;i++) rasterTri(sv[0],sv[i],sv[i+1],poly.sh);
+}
+function rasterTri(a,b,c,sh){
+  const area=(b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]); if (Math.abs(area)<1e-7) return;
+  const x0=Math.max(0,Math.floor(Math.min(a[0],b[0],c[0]))), x1=Math.min(RW-1,Math.ceil(Math.max(a[0],b[0],c[0])));
+  const y0=Math.max(0,Math.floor(Math.min(a[1],b[1],c[1]))), y1=Math.min(RH-1,Math.ceil(Math.max(a[1],b[1],c[1])));
+  if (x0>x1||y0>y1) return;
+  const inv=1/area;
+  const A0=(b[1]-c[1])*inv, B0=(c[0]-b[0])*inv, C0=((c[1]-b[1])*b[0]-(c[0]-b[0])*b[1])*inv;   // weight of a
+  const A1=(c[1]-a[1])*inv, B1=(a[0]-c[0])*inv, C1=((a[1]-c[1])*c[0]-(a[0]-c[0])*c[1])*inv;   // weight of b
+  const E=-1e-6;
+  for (let y=y0;y<=y1;y++){
+    const py=y+0.5, row=y*RW;
+    for (let x=x0;x<=x1;x++){
+      const px=x+0.5, w0=A0*px+B0*py+C0, w1=A1*px+B1*py+C1, w2=1-w0-w1;
+      if (w0<E||w1<E||w2<E) continue;
+      const iz=w0*a[2]+w1*b[2]+w2*c[2], i=row+x; if (iz<=ZB[i]) continue;
+      const z=1/iz;
+      R3[i]=sh((w0*a[3]+w1*b[3]+w2*c[3])*z,(w0*a[4]+w1*b[4]+w2*c[4])*z,(w0*a[5]+w1*b[5]+w2*c[5])*z,x,y);
+      ZB[i]=iz;
+    }
+  }
+}
+// ---- 3D lines (depth-tested, no depth write) ----
+function line3D(ax,ay,az,bx,by,bz,col,dash=0,phase=0,bias=0.004){
+  toCam(ax,ay,az); let a0=Tx,a1=Ty,a2=Tz; toCam(bx,by,bz); let b0=Tx,b1=Ty,b2=Tz;
+  if (a2<NEAR&&b2<NEAR) return;
+  if (a2<NEAR){ const t=(NEAR-a2)/(b2-a2); a0+=(b0-a0)*t; a1+=(b1-a1)*t; a2=NEAR; }
+  if (b2<NEAR){ const t=(NEAR-b2)/(a2-b2); b0+=(a0-b0)*t; b1+=(a1-b1)*t; b2=NEAR; }
+  const ia=1/a2, ib=1/b2, x0=CAM.cx+CAM.F*a0*ia, y0=CAM.cy-CAM.F*a1*ia, x1=CAM.cx+CAM.F*b0*ib, y1=CAM.cy-CAM.F*b1*ib;
+  const n=Math.ceil(Math.max(Math.abs(x1-x0),Math.abs(y1-y0)))+1; if (n>3000) return;
+  for (let k=0;k<=n;k++){
+    if (dash && ((((k+phase+100000)/dash)|0)&1)) continue;
+    const t=k/n, x=Math.floor(x0+(x1-x0)*t), y=Math.floor(y0+(y1-y0)*t); if (x<0||y<0||x>=RW||y>=RH) continue;
+    const iz=ia+(ib-ia)*t, i=y*RW+x; if (iz*(1+bias)<ZB[i]) continue; R3[i]=col;
+  }
+}
+function circle3D(cx,cy,z,r,col,dash=0){ const N=32; for (let k=0;k<N;k++){ if (dash && (k%2)) continue; const a0=k/N*Math.PI*2, a1=(k+1)/N*Math.PI*2; line3D(cx+Math.cos(a0)*r,cy+Math.sin(a0)*r,z,cx+Math.cos(a1)*r,cy+Math.sin(a1)*r,z,col); } }
+const darken=(c,f)=>pack(((c&255)*f)|0,(((c>>8)&255)*f)|0,(((c>>16)&255)*f)|0);
+applyQuality();
+function upscale(){                                           // nearest-neighbour from the RW x RH buffer to the 640x400 framebuffer
+  if (RW===VW && RH===VH){ fb32.set(R3); return; }
+  for (let y=0;y<VH;y++){ const so=UPY[y]*RW, d=y*VW; for (let x=0;x<VW;x++) fb32[d+x]=R3[so+UPX[x]]; }
+}
+// ============================ 10. 3D SCENE: ROOM, TABLE, LAMP ============================
+// All surfaces are procedural "shaders": f(worldX, worldY, worldZ, pixelX, pixelY) -> packed colour,
+// choosing a tone from a short colour ramp with 4x4 Bayer dithering (keeps the pixel-art look).
+const rampOf = a => a.map(h=>C(h));
+const R_FELT  = rampOf(['#08243f','#0f3e6a','#175a96','#2072b4','#2e8cd0']);
+const R_CUSH  = rampOf(['#05182c','#0a2e52','#114672','#175a96','#2470b0']);
+const R_WOOD  = rampOf(['#1a0c05','#3b1f0f','#6b3a1c','#9a5a2c','#c8874a']);
+const R_LEATH = rampOf(['#140b05','#2e1c0e','#4e321c','#6e4a2a']);
+const R_CARPET= rampOf(['#0a0406','#170810','#260c18','#381224','#4c1a30']);
+const R_PAT   = rampOf(['#120c06','#22180a','#3a2a10','#5a4418']);
+const R_WALL  = rampOf(['#05050a','#0a0a16','#121224','#1a1a34','#242446']);
+const R_PANEL = rampOf(['#0a0604','#160c06','#24140a','#341e10','#4a2c18']);
+const R_LAMP  = rampOf(['#03140a','#08301c','#10502e','#1a7444','#2a9a60']);
+const R_BRASS = rampOf(['#5a3a0e','#a8701a','#e8b84a','#fff0a0']);
+const R_NEON  = rampOf(['#2a0a20','#5a1a44','#a02a78','#ff4fb0','#ffd0ee']);
+const R_CYAN  = rampOf(['#06202a','#0e4050','#1a8aa0','#48d8e8','#d0faff']);
+const C_HOLE=COL.hole, C_HOLER=C('#1c120a'), C_CLEAR=C('#020203');
+function dith(r,l,x,y){ const n=r.length-1, v=l*n+(bayer(x,y)-0.5)*0.85; return r[v<=0?0:v>=n?n:Math.round(v)]; }
+function lampL(x,y){ const ex=(x-P.L/2)/(P.L/2+0.05), ey=(y-P.W/2)/(P.W/2+0.05); return 1-0.55*(ex*ex*0.85+ey*ey); }
+function grain(a,b){ return Math.sin(b*180+2.4*Math.sin(a*7+b*70)+0.8*Math.sin(a*26+b*200)); }
+function textMask(str){ const w=str.length*6-1, m=new Uint8Array(w*7); let cx=0; for (const ch of str){ const g=FONT[ch]||FONT['?']; for (let r=0;r<7;r++) for (let c=0;c<5;c++) if (g[r]&(16>>c)) m[r*w+cx+c]=1; cx+=6; } return {w,h:7,m}; }
+function maskAt(M,u,v){ const c=Math.floor(u), r=Math.floor(v); return (c>=0&&r>=0&&c<M.w&&r<M.h) ? M.m[r*M.w+c] : 0; }
+const LOGO=textMask('HAVIT'), SIGN2=textMask('PRO POOL'), EIGHT=textMask('8');
+const HC=0.037, HR=0.040, FLOOR=-0.79, CEIL=2.4, OW=P.CUSH_W+P.WOOD_W;
+const ROOM={x0:P.L/2-4.5, x1:P.L/2+4.5, y0:P.W/2-3.5, y1:P.W/2+3.5};
+const LAMP={x0:P.L/2-0.85, x1:P.L/2+0.85, y0:P.W/2-0.21, y1:P.W/2+0.21, z0:0.95, z1:1.08};
+const SPOTS=[[P.L*0.75,P.W/2],[P.L*0.25,P.W/2]];
+
+function shFelt(x,y,z,sx,sy){
+  for (let k=0;k<6;k++){ const p=POCKETS[k], dx=x-p.x, dy=y-p.y, d2=dx*dx+dy*dy; if (d2<p.hole*p.hole) return d2>(p.hole-0.007)*(p.hole-0.007)?C_HOLER:C_HOLE; }
+  let l=(lampL(x,y)-0.2)/0.85+(hash2(Math.floor(x*300)+999,Math.floor(y*300)+999)-0.5)*0.09;
+  { const eu=y-P.W/2, ev=x-P.L/2;                                                        // Havit emblem, turned 90 deg: reading direction runs down the table (+x), glyph-up points to -y
+    if (Math.abs(ev)<EMB_W*EMB_CELL/2 && Math.abs(eu)<EMB_H*EMB_CELL/2){ if (!EMB) EMB=buildEmb(); const d=EMB[Math.floor(EMB_H/2+eu/EMB_CELL)*EMB_W+Math.floor(ev/EMB_CELL+EMB_W/2)]; if (d===d) l=l*0.55+0.22+d*1.7; } }
+  for (const s of SPOTS) if (Math.abs(x-s[0])<0.009 && Math.abs(y-s[1])<0.009) l+=0.3;
+  return dith(R_FELT,l,sx,sy);
+}
+function mkCushTop(A,B){
+  const ux=B[0]-A[0], uy=B[1]-A[1], ln=Math.hypot(ux,uy), nx=-uy/ln, ny=ux/ln;
+  return (x,y,z,sx,sy)=>{ const d=Math.abs((x-A[0])*nx+(y-A[1])*ny); let l=(lampL(x,y)-0.2)/0.85*0.8; if (d<0.008) l+=0.3; return dith(R_CUSH,l,sx,sy); };
+}
+const shCushNose=(x,y,z,sx,sy)=>dith(R_CUSH, z>HC-0.007 ? 0.85 : (lampL(x,y)-0.2)/0.85*0.5, sx,sy);
+const shCushJaw =(x,y,z,sx,sy)=>dith(R_CUSH,(lampL(x,y)-0.2)/0.85*0.35,sx,sy);
+const shDark=()=>C_HOLE;
+function mkRailTop(horiz){
+  return (x,y,z,sx,sy)=>{
+    for (let k=0;k<6;k++){ const p=POCKETS[k], d=Math.hypot(x-p.x,y-p.y);
+      if (d<p.hole) return C_HOLE;
+      if (d<p.hole+0.016) return dith(R_LEATH,0.3+0.6*(d-p.hole)/0.016,sx,sy); }
+    if (horiz){ const my=y<0 ? -P.CUSH_W-P.WOOD_W/2 : P.W+P.CUSH_W+P.WOOD_W/2, k=Math.round(x/(P.L/8));
+      if (k>=1&&k<=7&&k!==4){ const dd=Math.abs(x-k*P.L/8)+Math.abs(y-my); if (dd<0.012) return dd<0.005?COL.white:COL.ivory; } }
+    else { const mx=x<0 ? -P.CUSH_W-P.WOOD_W/2 : P.L+P.CUSH_W+P.WOOD_W/2, k=Math.round(y/(P.W/4));
+      if (k>=1&&k<=3){ const dd=Math.abs(y-k*P.W/4)+Math.abs(x-mx); if (dd<0.012) return dd<0.005?COL.white:COL.ivory; } }
+    const a=horiz?x:y, b=horiz?y:x, inner=horiz ? (y<0 ? -P.CUSH_W-y : y-P.W-P.CUSH_W) : (x<0 ? -P.CUSH_W-x : x-P.L-P.CUSH_W);
+    let l=0.42+0.2*grain(a,b)+(lampL(x,y)-0.5)*0.5;
+    if (inner<0.006) l+=0.3; else if (inner>P.WOOD_W-0.006) l-=0.2;
+    return dith(R_WOOD,l,sx,sy);
+  };
+}
+function mkApron(horiz,f,uOf,pw){ return (x,y,z,sx,sy)=>{
+  if (uOf){ const u=uOf(x,y)/pw+0.5, v=(-0.065-z)/(pw*LINC_H/LINC_W); if (u>=0&&u<1&&v>=0&&v<1) return scaled(lincAt(u,v),0.5+0.5*f); }   // Lincoln plaque on the side of the table
+  if (z<-0.045&&z>-0.058) return dith(R_BRASS,0.35*f+0.1,sx,sy);              // brass inlay strip
+  let l=(0.3+0.12*grain(horiz?x:y,z*3))*f; if (z>HR-0.006) l+=0.25; return dith(R_WOOD,l,sx,sy); }; }
+const shLeg=f=>(x,y,z,sx,sy)=>dith(R_WOOD,(0.22+0.08*Math.sin(z*40+x*9+y*7))*f,sx,sy);
+function shFloor(x,y,z,sx,sy){
+  const cx=P.L/2, cy=P.W/2, ddx=Math.max(0,Math.abs(x-cx)-P.L/2), ddy=Math.max(0,Math.abs(y-cy)-P.W/2), r=Math.hypot(ddx,ddy);
+  let l=0.18+0.62*Math.exp(-r*0.8);
+  if (Math.abs(x-cx)<P.L/2+0.16 && Math.abs(y-cy)<P.W/2+0.16) l*=0.45;          // shadow under the table
+  const u=(x+y)*2.0, v=(x-y)*2.0, fu=u-Math.floor(u), fv=v-Math.floor(v);
+  if (fu<0.05||fv<0.05) return dith(R_PAT,l*0.9,sx,sy);                         // gold diamond lattice
+  return dith(R_CARPET,l+(hash2(Math.floor(x*120)+999,Math.floor(y*120)+999)-0.5)*0.12,sx,sy);
+}
+const shCeil=(x,y,z,sx,sy)=>dith(R_WALL,0.08+0.22*Math.exp(-Math.hypot(x-P.L/2,y-P.W/2)*0.7),sx,sy);
+
+// ---- Lincoln Billiard Club logo (לינקולן ביליארד) ----
+// Pixel version of the club's real wordmark (lincoln.co.il): a heavy black Hebrew "לינקולן", a grey cue
+// stick tapering under it, "ביליארד" in dark red, and a square maroon emblem holding a black 8-ball with a
+// gold crescent swoosh, a black crescent on the right and a pale ring at the lower left. Authored as a 124x32
+// indexed bitmap in screen orientation (emblem on the right, as the Hebrew reads right-to-left).
+const LINC_W=124, LINC_H=32;
+const LINC_COL=[[232,228,216],[16,16,20],[160,28,36],[138,26,34],[232,176,46],[110,110,116],[250,250,246],[190,190,188],[22,22,26],[96,96,108],[26,18,8]];
+let LINC=null;
+function buildLinc(){
+  const g=new Uint8Array(LINC_W*LINC_H);
+  const set=(x,y,i)=>{ x=Math.floor(x); y=Math.floor(y); if (x>=0&&y>=0&&x<LINC_W&&y<LINC_H) g[y*LINC_W+x]=i; };
+  const heb=(str,xr,y,sc,bold,adv,idx)=>{                                    // right-aligned Hebrew; first character is the rightmost
+    let cx=xr; const gw=5*sc+(bold?1:0);
+    for (const ch of str){ const gl=FONT[ch]||FONT[' '], xl=cx-gw;
+      for (let r=0;r<7;r++) for (let c=0;c<5;c++) if (gl[r]&(16>>c)) for (let dy=0;dy<sc;dy++) for (let dx=0;dx<sc+(bold?1:0);dx++) set(xl+c*sc+dx,y+r*sc+dy,idx);
+      cx-=adv; }
+  };
+  for (let x=0;x<LINC_W;x++){ set(x,0,10); set(x,LINC_H-1,10); } for (let y=0;y<LINC_H;y++){ set(0,y,10); set(LINC_W-1,y,10); }
+  for (let x=2;x<=92;x++){ const t=(x-2)/90, th=1+2*t, yc=21.2-1.3*t; for (let y=Math.floor(yc-th/2); y<=Math.ceil(yc+th/2); y++) set(x,y,5); }   // the cue stick
+  heb('לינקולן',92,3,2,true,12,1);                                             // big black wordmark
+  { let cx=92; for (const ch of 'ביליארד'){ const HF=HFONT[ch]; for (let r=2;r<8;r++) for (let c=0;c<6;c++) if (HF[r]&(32>>c)) set(cx-6+c,20+(r-2)+1,2); cx-=7; } }                                             // red "billiard"
+  // emblem
+  const bx=107.5, by=16.5;
+  for (let y=3;y<=28;y++) for (let x=95;x<=120;x++){
+    const px=x+0.5, py=y+0.5, d=Math.hypot(px-bx,py-by); let i=3;
+    if (d<=9) i=8;
+    else {
+      if (Math.hypot(px-111,py-13.5)<12.8 && d>10.6 && (px-bx)-(py-by)>2) i=4;          // gold crescent (upper right)
+      if (Math.hypot(px-117.5,py-16.5)<=8.2 && Math.hypot(px-113.5,py-16.5)>7.0 && px>=113) i=1;   // black crescent (right)
+      if (d>10.6 && d<12.4 && px<bx+2 && py>by-1) i=7;                                  // pale ring (lower left)
+    }
+    if (d<=9 && Math.hypot(px-104,py-12.5)<1.8) i=9;                                     // ball highlight
+    if (d<=9 && Math.hypot(px-108.5,py-15.5)<=3.9) i=6;                                  // number disc
+    set(x,y,i);
+  }
+  const e8=FONT['8']; for (let r=0;r<7;r++) for (let c=0;c<5;c++) if (e8[r]&(16>>c)) set(106+c,12+r,1);
+  return g;
+}
+function lincAt(u,v){ if (!LINC) LINC=buildLinc(); return LINC_COL[LINC[Math.floor(v*LINC_H)*LINC_W+Math.floor(u*LINC_W)]]; }
+const LINC_SIGN={ x1:{a:-1.9,h:1.62}, x0:{a:1.5,h:1.5}, y0:{a:1.9,h:1.6}, y1:{a:-1.9,h:1.6} };   // one lit sign on every wall, beside the existing art
+const scaled=(c,f)=>pack(clamp(c[0]*f,0,255)|0,clamp(c[1]*f,0,255)|0,clamp(c[2]*f,0,255)|0);
+
+// ---- Havit emblem for the middle of the cloth ----
+// A round tone-on-tone emblem (radius 0.30 m): Havit's face in a disc, a ring with 32 tick marks, and a ribbon
+// reading HAVIT. It is stored as a brightness OFFSET for the cloth (Float32 grid, 4 mm cells, NaN = outside) so
+// it reads as a woven design in the same blue, never as a bright decal, and balls and aim lines stay readable on top.
+// Logo layout (local frame: a = reading direction, b = glyph-up). On the cloth it is turned 90 deg: a runs along the table (+x), b points to screen-left (-y).
+const EMB_W=250, EMB_H=136, EMB_CELL=0.004;               // 1.00 m (reading direction) x 0.544 m
+let EMB=null;
+function buildEmb(){
+  const g=new Float32Array(EMB_W*EMB_H).fill(NaN), face=makeHavit(64,'happy'), HW=EMB_W*EMB_CELL/2, HH=EMB_H*EMB_CELL/2, CR=0.085;
+  const glyph=(str,ax,ay,a0,b0,a,b)=>{                       // is pixel (a,b) inside the text `str`? ax/ay = font-pixel size along/up, (a0,b0) = left edge / vertical centre
+    const adv=6*ax, col=Math.floor((a-a0)/adv), lx=(a-a0)-col*adv, row=Math.floor((b0+3.5*ay-b)/ay);
+    return col>=0&&col<str.length&&lx<5*ax&&row>=0&&row<7&&((FONT[str[col]]||FONT['?'])[row]&(16>>Math.floor(lx/ax)))>0; };
+  const FACE_A=-0.06, FACE_B=0.105, FACE_W=0.34, FACE_H=0.36;
+  const BAN=[-0.205,-0.095], BANTXT='PROFESSIONAL POOL', BAN_PX=0.0085;
+  for (let j=0;j<EMB_H;j++) for (let i=0;i<EMB_W;i++){
+    const a=(i+0.5-EMB_W/2)*EMB_CELL, b=(EMB_H/2-(j+0.5))*EMB_CELL;
+    const qx=Math.abs(a)-(HW-CR), qy=Math.abs(b)-(HH-CR);    // rounded-rectangle silhouette
+    if (Math.hypot(Math.max(qx,0),Math.max(qy,0))>CR) continue;
+    let d=0.05 + 0.05*Math.sin((a+b)*60);                    // base patch with a faint diagonal sheen
+    const fa=a-FACE_A, fb=b-FACE_B, inFace=Math.abs(fa)<FACE_W/2 && Math.abs(fb)<FACE_H/2;
+    const HAv = glyph('HA',0.02,0.034,-0.47,FACE_B,a,b), HAs = glyph('HA',0.02,0.034,-0.47,FACE_B,a-0.008,b+0.012);
+    const VITv= glyph('VIT',0.02,0.034,0.13,FACE_B,a,b),  VITs= glyph('VIT',0.02,0.034,0.13,FACE_B,a-0.008,b+0.012);
+    if (inFace){                                             // Havit's face is the middle of the word: HA [face] VIT
+      d=-0.16; const fx=Math.floor((fa/FACE_W+0.5)*64), fy=Math.floor((0.5-fb/FACE_H)*64);
+      if (fx>=0&&fx<64&&fy>=0&&fy<64){ const c=face.data[fy*64+fx]; if (c>>>24){ const lum=((c&255)*0.3+((c>>8)&255)*0.59+((c>>16)&255)*0.11)/255; d=clamp((lum-0.30)*0.95,-0.3,0.34); } }
+    } else if (Math.abs(fa)<FACE_W/2+0.016 && Math.abs(fb)<FACE_H/2+0.016) d=0.42;   // bright frame around the face
+    else if (HAv||VITv) d=-0.36;                             // big stretched letters
+    else if (HAs||VITs) d=-0.12;                             // their drop shadow
+    else if (b>BAN[0] && b<BAN[1]){                          // banner under the word
+      d=-0.3; if (glyph(BANTXT,BAN_PX,BAN_PX,-0.4335,(BAN[0]+BAN[1])/2,a,b)) d=0.44;
+    }
+    else if (b<BAN[0]-0.012 && b>BAN[0]-0.03 && Math.abs(a)<0.45) d=0.3;   // light underline beneath the banner
+    g[j*EMB_W+i]=d;
+  }
+  return g;
+}
+let PORTRAIT=null;
+// wall decorations. a = metres along the wall (left->right as seen from inside), h = height above floor
+function wallDeco(kind,a,h,l,sx,sy){
+  { const S=LINC_SIGN[kind], u=(a-S.a+0.76)/1.52, v=(S.h+0.196-h)/0.392; if (u>=0&&u<1&&v>=0&&v<1) return scaled(lincAt(u,v),Math.min(1.1,0.6+l*0.8)); }   // Lincoln Billiard sign
+  if (kind==='x1'){                                                             // neon "HAVIT / PRO POOL"
+    if (h>1.5&&h<2.1&&Math.abs(a)<1.0){
+      const u=(a+0.87)/0.06, v=(2.02-h)/0.06;
+      if (maskAt(LOGO,u,v)) return dith(R_NEON,0.82+0.12*Math.sin(G.time*2.3),sx,sy);
+      if (maskAt(LOGO,u+0.8,v)||maskAt(LOGO,u-0.8,v)||maskAt(LOGO,u,v+0.8)||maskAt(LOGO,u,v-0.8)) return dith(R_NEON,0.3,sx,sy);
+    }
+    if (h>1.24&&h<1.52&&Math.abs(a)<0.8){
+      const u=(a+0.705)/0.03, v=(1.49-h)/0.03;
+      if (maskAt(SIGN2,u,v)) return dith(R_CYAN,0.85,sx,sy);
+      if (maskAt(SIGN2,u+0.8,v)||maskAt(SIGN2,u-0.8,v)||maskAt(SIGN2,u,v+0.8)||maskAt(SIGN2,u,v-0.8)) return dith(R_CYAN,0.28,sx,sy);
+    }
+  } else if (kind==='y0'){                                                      // framed portrait of Havit
+    const hw=0.4, hb=1.08, ht=1.92;
+    if (Math.abs(a)<hw && h>hb && h<ht){
+      if (Math.abs(a)>hw-0.05 || h<hb+0.05 || h>ht-0.05) return dith(R_BRASS,0.35+0.3*((h-hb)/(ht-hb)),sx,sy);
+      if (!PORTRAIT) PORTRAIT=makeHavit(64,'happy');
+      const u=Math.floor((a+hw-0.05)/(2*hw-0.1)*64), v=Math.floor((ht-0.05-h)/(ht-hb-0.1)*64);
+      const c=PORTRAIT.data[clamp(v,0,63)*64+clamp(u,0,63)];
+      return c ? c : dith(R_WALL,0.75,sx,sy);
+    }
+    if (Math.abs(a)<0.13 && h>1.01 && h<1.06) return dith(R_BRASS,0.6,sx,sy);
+  } else if (kind==='y1'){                                                      // wall cue rack
+    if (Math.abs(a)<0.6 && h>1.05 && h<2.1){
+      if (Math.abs(h-1.16)<0.025 || Math.abs(h-1.95)<0.025) return dith(R_BRASS,0.45,sx,sy);
+      for (let i=0;i<7;i++){ const ca=-0.45+i*0.15; if (Math.abs(a-ca)<0.012 && h>1.1 && h<2.05)
+        return h<1.45 ? (Math.abs(h-1.38)<0.012 ? dith(R_BRASS,0.6,sx,sy) : dith(R_WOOD,0.3,sx,sy)) : dith(R_WOOD,0.75+0.1*Math.sin(i),sx,sy); }
+      return dith(R_PANEL,0.55,sx,sy);
+    }
+  } else if (kind==='x0'){                                                      // framed 8-ball poster
+    if (Math.abs(a)<0.42 && h>1.08 && h<1.92){
+      if (Math.abs(a)>0.37 || h<1.13 || h>1.87) return dith(R_BRASS,0.45,sx,sy);
+      const d=Math.hypot(a,h-1.5);
+      if (d<0.12){ if (maskAt(EIGHT,(a+0.075)/0.03,(1.605-h)/0.03)) return COL.ink; return COL.white; }
+      if (d<0.3){ const hl=Math.hypot(a+0.1,h-1.62); return hl<0.06 ? C('#5a5a66') : C('#141414'); }
+      return dith(R_WALL,0.55,sx,sy);
+    }
+  }
+  return 0;
+}
+function mkWall(kind){
+  return (x,y,z,sx,sy)=>{
+    const h=z-FLOOR, a = kind==='x0' ? (P.W/2-y) : kind==='x1' ? (y-P.W/2) : kind==='y0' ? (x-P.L/2) : (P.L/2-x);
+    const dd=Math.hypot((x-P.L/2)/5,(y-P.W/2)/4);
+    const l=0.62-0.3*dd-Math.max(0,h-2.0)*0.18;
+    const deco=wallDeco(kind,a,h,l,sx,sy); if (deco) return deco;
+    if (h<0.95){ const pa=a*1.2, fp=pa-Math.floor(pa); let lv=l*0.85; if (h<0.1||h>0.88||fp<0.03||fp>0.97) lv*=0.6; else if (fp<0.07||h>0.82) lv*=1.3; return dith(R_PANEL,lv,sx,sy); }
+    if (h<1.0) return dith(R_BRASS,l*0.55,sx,sy);
+    return dith(R_WALL,l+((Math.floor(a*7)&1)?0.07:0),sx,sy);
+  };
+}
+const shLampSide=(x,y,z,sx,sy)=> z<LAMP.z0+0.016 ? dith(R_BRASS,0.55,sx,sy) : dith(R_LAMP,0.25+0.5*(LAMP.z1-z)/(LAMP.z1-LAMP.z0),sx,sy);
+const shLampTop=(x,y,z,sx,sy)=>dith(R_LAMP,0.12,sx,sy);
+const shLampBot=(x,y,z,sx,sy)=>{ const k=Math.round((x-P.L/2)/0.55), bx=P.L/2+k*0.55, d=Math.hypot((x-bx)*1.6,(y-P.W/2)*2.2);
+  return d<0.1 ? COL.white : d<0.2 ? (bayer(sx,sy)<0.6?COL.white:COL.goldL) : (bayer(sx,sy)<0.5?COL.goldL:COL.gold); };
+
+const MESH=[];
+function quad(a,b,c,d,sh,lamp){ MESH.push({v:[a[0],a[1],a[2],b[0],b[1],b[2],c[0],c[1],c[2],d[0],d[1],d[2]],sh,lamp:!!lamp}); }
+function vbox(x0,y0,z0,x1,y1,z1,top,side,bottom,lamp){   // side(f): f 0:-y 1:+x 2:+y 3:-x
+  if (top) quad([x0,y0,z1],[x1,y0,z1],[x1,y1,z1],[x0,y1,z1],top,lamp);
+  if (bottom) quad([x0,y0,z0],[x1,y0,z0],[x1,y1,z0],[x0,y1,z0],bottom,lamp);
+  quad([x0,y0,z0],[x1,y0,z0],[x1,y0,z1],[x0,y0,z1],side(0),lamp);
+  quad([x1,y0,z0],[x1,y1,z0],[x1,y1,z1],[x1,y0,z1],side(1),lamp);
+  quad([x0,y1,z0],[x1,y1,z0],[x1,y1,z1],[x0,y1,z1],side(2),lamp);
+  quad([x0,y0,z0],[x0,y1,z0],[x0,y1,z1],[x0,y0,z1],side(3),lamp);
+}
+function buildScene(){
+  MESH.length=0; const L=P.L, W=P.W, CW=P.CUSH_W, {x0,x1,y0,y1}=ROOM;
+  quad([x0,y0,FLOOR],[x1,y0,FLOOR],[x1,y1,FLOOR],[x0,y1,FLOOR],shFloor);
+  quad([x0,y0,CEIL],[x1,y0,CEIL],[x1,y1,CEIL],[x0,y1,CEIL],shCeil);
+  quad([x0,y0,FLOOR],[x1,y0,FLOOR],[x1,y0,CEIL],[x0,y0,CEIL],mkWall('y0'));
+  quad([x0,y1,FLOOR],[x1,y1,FLOOR],[x1,y1,CEIL],[x0,y1,CEIL],mkWall('y1'));
+  quad([x0,y0,FLOOR],[x0,y1,FLOOR],[x0,y1,CEIL],[x0,y0,CEIL],mkWall('x0'));
+  quad([x1,y0,FLOOR],[x1,y1,FLOOR],[x1,y1,CEIL],[x1,y0,CEIL],mkWall('x1'));
+  for (const [lx,ly] of [[-0.03,-0.03],[L/2,-0.03],[L+0.03,-0.03],[-0.03,W+0.03],[L/2,W+0.03],[L+0.03,W+0.03]])
+    vbox(lx-0.065,ly-0.065,FLOOR,lx+0.065,ly+0.065,-0.2,null,f=>shLeg([0.7,1,0.8,0.55][f]));
+  quad([-OW,-OW,-0.2],[L+OW,-OW,-0.2],[L+OW,-OW,HR],[-OW,-OW,HR],mkApron(true,0.7,(x,y)=>P.L/2-x,0.5));
+  quad([-OW,W+OW,-0.2],[L+OW,W+OW,-0.2],[L+OW,W+OW,HR],[-OW,W+OW,HR],mkApron(true,1.0,(x,y)=>x-P.L/2,0.5));
+  quad([-OW,-OW,-0.2],[-OW,W+OW,-0.2],[-OW,W+OW,HR],[-OW,-OW,HR],mkApron(false,0.55,(x,y)=>y-P.W/2,0.46));
+  quad([L+OW,-OW,-0.2],[L+OW,W+OW,-0.2],[L+OW,W+OW,HR],[L+OW,-OW,HR],mkApron(false,0.85,(x,y)=>P.W/2-y,0.46));
+  quad([-OW,-OW,-0.2],[L+OW,-OW,-0.2],[L+OW,W+OW,-0.2],[-OW,W+OW,-0.2],shDark);
+  quad([-OW,-OW,HR],[L+OW,-OW,HR],[L+OW,-CW,HR],[-OW,-CW,HR],mkRailTop(true));
+  quad([-OW,W+CW,HR],[L+OW,W+CW,HR],[L+OW,W+OW,HR],[-OW,W+OW,HR],mkRailTop(true));
+  quad([-OW,-CW,HR],[-CW,-CW,HR],[-CW,W+CW,HR],[-OW,W+CW,HR],mkRailTop(false));
+  quad([L+CW,-CW,HR],[L+OW,-CW,HR],[L+OW,W+CW,HR],[L+CW,W+CW,HR],mkRailTop(false));
+  // inner rail faces: only visible through the pocket mouths (dark pocket interior)
+  quad([-CW,-CW,-0.06],[L+CW,-CW,-0.06],[L+CW,-CW,HR],[-CW,-CW,HR],shDark);
+  quad([-CW,W+CW,-0.06],[L+CW,W+CW,-0.06],[L+CW,W+CW,HR],[-CW,W+CW,HR],shDark);
+  quad([-CW,-CW,-0.06],[-CW,W+CW,-0.06],[-CW,W+CW,HR],[-CW,-CW,HR],shDark);
+  quad([L+CW,-CW,-0.06],[L+CW,W+CW,-0.06],[L+CW,W+CW,HR],[L+CW,-CW,HR],shDark);
+  quad([-CW,-CW,0],[L+CW,-CW,0],[L+CW,W+CW,0],[-CW,W+CW,0],shFelt);
+  for (const [A,B,eb,ea] of CUSH_POLYS){
+    quad([A[0],A[1],HC],[B[0],B[1],HC],[eb[0],eb[1],HC],[ea[0],ea[1],HC],mkCushTop(A,B));
+    quad([A[0],A[1],0],[B[0],B[1],0],[B[0],B[1],HC],[A[0],A[1],HC],shCushNose);
+    quad([A[0],A[1],0],[ea[0],ea[1],0],[ea[0],ea[1],HC],[A[0],A[1],HC],shCushJaw);
+    quad([B[0],B[1],0],[eb[0],eb[1],0],[eb[0],eb[1],HC],[B[0],B[1],HC],shCushJaw);
+  }
+  vbox(LAMP.x0,LAMP.y0,LAMP.z0,LAMP.x1,LAMP.y1,LAMP.z1,shLampTop,()=>shLampSide,shLampBot,true);
+}
+
+// ---- balls: exact ray-sphere impostors (per-pixel depth), textured by the physics orientation ----
+const LIGHT=(()=>{ const l=[-0.45,-0.6,0.66], m=Math.hypot(...l); return l.map(v=>v/m); })();   // 2D icon light (HUD)
+const HALF=(()=>{ const h=[LIGHT[0],LIGHT[1],LIGHT[2]+1], m=Math.hypot(...h); return h.map(v=>v/m); })();
+const SHADE_LV=[0.55,0.74,0.9,1.04];
+const ICON_ORI=[0,-1,0, 0,0,1, -1,0,0];
+function surface(n,lx,ly,lz){
+  const base=BALL_RGB[n];
+  if (n===0) return (lz>0.93||lz<-0.93) ? [205,45,45] : base;
+  const ax=Math.abs(lx);
+  if (ax>0.8) return ax>0.95 ? [25,25,25] : [244,244,236];   // number disc (v2.1: larger, easier to read)
+  if (n>=9) return Math.abs(lz)<0.55 ? base : [244,244,236];
+  return base;
+}
+const BALL_INK=C('#06060c');
+function drawBall3D(n,ori,bx,by,bz,bright=1,ghost=false){
+  const R=P.R; toCam(bx,by,bz); if (Tz<NEAR+R) return;
+  const iz0=1/Tz, sx=CAM.cx+CAM.F*Tx*iz0, sy=CAM.cy-CAM.F*Ty*iz0, rs=CAM.F*R*iz0+1;
+  const x0=Math.max(0,Math.floor(sx-rs)), x1=Math.min(RW-1,Math.ceil(sx+rs)), y0=Math.max(0,Math.floor(sy-rs)), y1=Math.min(RH-1,Math.ceil(sy+rs));
+  if (x0>x1||y0>y1) return;
+  const ox=CAM.x-bx, oy=CAM.y-by, oz=CAM.z-bz, cc=ox*ox+oy*oy+oz*oz-R*R;
+  let lx=P.L/2-bx, ly=P.W/2-by, lz=1.0-bz; { const m=Math.hypot(lx,ly,lz); lx/=m; ly/=m; lz/=m; }
+  const o=ori||ICON_ORI;
+  for (let y=y0;y<=y1;y++){ const b=-(y+0.5-CAM.cy)/CAM.F;
+    for (let x=x0;x<=x1;x++){ const a=(x+0.5-CAM.cx)/CAM.F;
+      const dx=CAM.fx+CAM.rx*a+CAM.ux*b, dy=CAM.fy+CAM.ry*a+CAM.uy*b, dz=CAM.fz+CAM.uz*b;
+      const A=dx*dx+dy*dy+dz*dz, B=dx*ox+dy*oy+dz*oz, disc=B*B-A*cc; if (disc<0) continue;
+      const t=(-B-Math.sqrt(disc))/A; if (t<NEAR) continue;
+      const iz=1/t, i=y*RW+x; if (iz<=ZB[i]) continue;
+      if (ghost){ if ((x+y)&1) continue; R3[i]=bayer(x,y)>0.5?COL.white:COL.mist; continue; }
+      const nx=(ox+dx*t)/R, ny=(oy+dy*t)/R, nz=(oz+dz*t)/R, wz=-nz;            // physics z points down
+      const col=surface(n, o[0]*nx+o[3]*ny+o[6]*wz, o[1]*nx+o[4]*ny+o[7]*wz, o[2]*nx+o[5]*ny+o[8]*wz);
+      const vm=Math.sqrt(A), vx=-dx/vm, vy=-dy/vm, vz=-dz/vm, ndv=nx*vx+ny*vy+nz*vz;
+      if (ndv<0.17){ R3[i]=BALL_INK; ZB[i]=iz; continue; }               // v2.1: dark silhouette rim, so balls pop off the cloth
+      let sh=0.3+0.78*Math.max(0,nx*lx+ny*ly+nz*lz); if (ndv<0.35) sh*=0.8;
+      const lv=SHADE_LV[clamp(Math.round((sh-0.3)/0.8*3+(bayer(x,y)-0.5)*0.8),0,3)]*bright;
+      const hx=lx+vx, hy=ly+vy, hz=lz+vz, sp=(nx*hx+ny*hy+nz*hz)/Math.hypot(hx,hy,hz);
+      let r=col[0]*lv, g=col[1]*lv, bb=col[2]*lv;
+      if (sp>0.985){ r=g=bb=250*bright; } else if (sp>0.95){ r+=(255-r)*0.35; g+=(255-g)*0.35; bb+=(255-bb)*0.35; }
+      R3[i]=pack(clamp(r,0,255)|0,clamp(g,0,255)|0,clamp(bb,0,255)|0); ZB[i]=iz;
+    }
+  }
+}
+// soft contact shadows: decal on the felt plane under each ball (only where the felt is visible)
+function ballShadows(list){
+  for (const [bx,by] of list){
+    const sx_=bx+(bx-P.L/2)*0.05, sy_=by+(by-P.W/2)*0.05, rr=P.R*0.95;
+    let x0=1e9,x1=-1e9,y0=1e9,y1=-1e9,ok=false;
+    for (const [cx,cy] of [[-1,-1],[1,-1],[1,1],[-1,1]]){ const p=proj(sx_+cx*rr,sy_+cy*rr,0); if (!p) continue; ok=true; x0=Math.min(x0,p.x); x1=Math.max(x1,p.x); y0=Math.min(y0,p.y); y1=Math.max(y1,p.y); }
+    if (!ok) continue;
+    x0=Math.max(0,Math.floor(x0)); x1=Math.min(RW-1,Math.ceil(x1)); y0=Math.max(0,Math.floor(y0)); y1=Math.min(RH-1,Math.ceil(y1));
+    for (let y=y0;y<=y1;y++) for (let x=x0;x<=x1;x++){
+      const h=rayPlane(x+0.5,y+0.5,0); if (!h) continue;
+      const i=y*RW+x, iz=1/h.t; if (Math.abs(ZB[i]-iz)>iz*0.004) continue;
+      const d=Math.hypot(h.x-sx_,h.y-sy_)/rr; if (d>1 || (d>0.7 && ((x+y)&1))) continue;
+      R3[i]=darken(R3[i],0.55);
+    }
+  }
+}
+// ---- the cue stick: tapered capsule in 3D, perspective-correct along its length ----
+function cueCols(t){
+  return t<0.012?[COL.chalk,COL.chalk,COL.chalk] : t<0.04?[COL.white,COL.ivory,COL.silver] : t<0.6?[COL.goldL,0xff90c8e8,COL.woodH]
+       : t<0.62?[COL.white,COL.silver,COL.mist] : t<0.95?((t>0.69&&t<0.71)||(t>0.78&&t<0.8)?[COL.goldL,COL.gold,COL.goldD]:[COL.woodL,COL.woodM,COL.woodD]) : [COL.steel,COL.slate,COL.ink];
+}
+const CUE_LEN=1.47, CUE_R0=0.0065, CUE_R1=0.0145;
+function drawCue3D(cg){
+  const {tx:tx0,ty:ty0,tz:tz0,dx,dy,dz}=cg;
+  toCam(tx0,ty0,tz0); const z0=Tz, dzc=dx*CAM.fx+dy*CAM.fy+dz*CAM.fz, zmin=NEAR+0.02;
+  let s0=0, s1=CUE_LEN;
+  if (z0<zmin){ if (dzc<=0) return; s0=(zmin-z0)/dzc; }
+  if (z0+dzc*CUE_LEN<zmin){ if (dzc>=0) return; s1=(zmin-z0)/dzc; }
+  if (s1<=s0) return;
+  const pa=proj(tx0+dx*s0,ty0+dy*s0,tz0+dz*s0), pb=proj(tx0+dx*s1,ty0+dy*s1,tz0+dz*s1); if (!pa||!pb) return;
+  const rad=s=>CUE_R0+(CUE_R1-CUE_R0)*(s/CUE_LEN), ra=rad(s0)*pa.k, rb=rad(s1)*pb.k, m=Math.max(ra,rb)+1;
+  const x0=Math.max(0,Math.floor(Math.min(pa.x,pb.x)-m)), x1=Math.min(RW-1,Math.ceil(Math.max(pa.x,pb.x)+m));
+  const y0=Math.max(0,Math.floor(Math.min(pa.y,pb.y)-m)), y1=Math.min(RH-1,Math.ceil(Math.max(pa.y,pb.y)+m));
+  const ex=pb.x-pa.x, ey=pb.y-pa.y, L2=ex*ex+ey*ey||1e-6, Ln=Math.sqrt(L2);
+  for (let y=y0;y<=y1;y++) for (let x=x0;x<=x1;x++){
+    const px=x+0.5, py=y+0.5; let t=((px-pa.x)*ex+(py-pa.y)*ey)/L2; t=t<0?0:t>1?1:t;
+    const iz=pa.iz+(pb.iz-pa.iz)*t, u=t*pb.iz/iz, s=s0+(s1-s0)*u, rs=rad(s)*CAM.F*iz;
+    const cx=pa.x+ex*t, cy=pa.y+ey*t, d=Math.hypot(px-cx,py-cy); if (d>rs+0.35) continue;
+    const i=y*RW+x; if (iz<=ZB[i]) continue;
+    const k=((px-pa.x)*ey-(py-pa.y)*ex)/Ln/Math.max(rs,0.5), c=cueCols(s/CUE_LEN);
+    R3[i]= d>rs-0.6 && rs>1.6 ? c[2] : k<-0.15 ? c[0] : k>0.35 ? c[2] : c[1]; ZB[i]=iz;
+  }
+}
+
+// ============================ 11. PLAYER SPRITES (3D paper dolls) ============================
+// Havit (and the placeholder rival) are 2D pixel sprites assembled from flat parts (ellipses and
+// tapered capsules) whose anchor points live in 3D around the cue ball. Every part is projected,
+// sized by perspective and depth-tested, so the figure sits correctly in the scene from any camera
+// (HD-2D style). Local frame: f = forward along the aim, r = shooter's right, u = height above felt.
+const PAL = {
+  havit:{skin:HV.skin,skinS:HV.skinS,skinD:HV.skinD,hair:HV.hair,hairH:HV.hairH,beard:HV.beard,beardH:HV.beardH,vest:HV.vest,vestS:HV.vestS,vestH:HV.vestH,
+         shirt:HV.shirt,shirtS:HV.shirtS,trim:HV.gold,trimD:HV.goldD,metal:HV.silver,curly:true,glasses:true,hoops:true},
+  // PLACEHOLDER rival - the user will provide the real design later. Plain grey suit, short brown hair.
+  // AFEK (rival): from the user's reference photo - dark messy wavy hair, light stubble, black shirt, charcoal waistcoat with silver trim
+  rival:{skin:AF.skin,skinS:AF.skinS,skinD:AF.skinD,hair:AF.hair,hairH:AF.hairH,beard:null,beardH:null,vest:AF.vest,vestS:AF.vestS,vestH:AF.vestH,
+         shirt:[62,62,80],shirtS:[38,38,52],trim:AF.silver,trimD:AF.silverD,metal:AF.silver,curly:false,wavy:true,nape:0.56,tufts:true,glasses:false,hoops:false}
+};
+const pk=(c,f=1)=>pack(clamp(c[0]*f,0,255)|0,clamp(c[1]*f,0,255)|0,clamp(c[2]*f,0,255)|0);
+const PALP={};
+for (const k in PAL){ const p=PAL[k], o={curly:p.curly,glasses:p.glasses,hoops:p.hoops};
+  for (const c in p) if (Array.isArray(p[c])) o[c]=pk(p[c]);
+  o.hairD=pk(p.hair,0.55); o.vestD=pk(p.vest,0.6); PALP[k]=o; }
+function pEllipse(cx,cy,rx,ry,iz,fn,outline=true){
+  if (rx<0.6||ry<0.6) return;
+  const x0=Math.max(0,Math.floor(cx-rx-1.5)), x1=Math.min(RW-1,Math.ceil(cx+rx+1.5)), y0=Math.max(0,Math.floor(cy-ry-1.5)), y1=Math.min(RH-1,Math.ceil(cy+ry+1.5));
+  const izo=iz*0.9985;
+  for (let y=y0;y<=y1;y++) for (let x=x0;x<=x1;x++){
+    const px=x+0.5-cx, py=y+0.5-cy, u=px/rx, v=py/ry, q=u*u+v*v, i=y*RW+x;
+    if (q<=1){ if (iz>=ZB[i]){ const c=fn(u,v,x,y); if (c){ R3[i]=c; ZB[i]=iz; } } }
+    else if (outline){ const uo=px/(rx+1), vo=py/(ry+1); if (uo*uo+vo*vo<=1 && izo>ZB[i]){ R3[i]=COL.ink; ZB[i]=izo; } }
+  }
+}
+function pCapsule(a,b,ra,rb,fn){
+  const m=Math.max(ra,rb)+1.5;
+  const x0=Math.max(0,Math.floor(Math.min(a.x,b.x)-m)), x1=Math.min(RW-1,Math.ceil(Math.max(a.x,b.x)+m));
+  const y0=Math.max(0,Math.floor(Math.min(a.y,b.y)-m)), y1=Math.min(RH-1,Math.ceil(Math.max(a.y,b.y)+m));
+  const ex=b.x-a.x, ey=b.y-a.y, L2=ex*ex+ey*ey||1e-6, Ln=Math.sqrt(L2);
+  for (let y=y0;y<=y1;y++) for (let x=x0;x<=x1;x++){
+    const px=x+0.5, py=y+0.5; let t=((px-a.x)*ex+(py-a.y)*ey)/L2; t=t<0?0:t>1?1:t;
+    const r=ra+(rb-ra)*t, d=Math.hypot(px-a.x-ex*t,py-a.y-ey*t), iz=a.iz+(b.iz-a.iz)*t, i=y*RW+x;
+    if (d<=r){ if (iz>=ZB[i]){ const c=fn(t,((px-a.x)*ey-(py-a.y)*ex)/Ln/r,x,y); if (c){ R3[i]=c; ZB[i]=iz; } } }
+    else if (d<=r+1){ const izo=iz*0.9985; if (izo>ZB[i]){ R3[i]=COL.ink; ZB[i]=izo; } }
+  }
+}
+function pDot(x,y,c,iz){ x=Math.floor(x); y=Math.floor(y); if (x<0||y<0||x>=RW||y>=RH) return; const i=y*RW+x; if (iz>=ZB[i]){ R3[i]=c; ZB[i]=iz; } }
+function pLine(x0,y0,x1,y1,c,iz){ const n=Math.ceil(Math.max(Math.abs(x1-x0),Math.abs(y1-y0)))+1; for (let k=0;k<=n;k++) pDot(x0+(x1-x0)*k/n,y0+(y1-y0)*k/n,c,iz); }
+const hairBit=(x,y,curly)=>hairTex(x,y,0,1,curly);
+function drawHeadBack(pal,H,rx,ry){
+  const iz=H.iz;
+  if (pal.beard) for (const sd of [-1,1])                                        // full beard shows at the jaw line
+    pEllipse(H.x+sd*rx*0.72,H.y+ry*0.6,rx*0.32,ry*0.27,iz*0.997,(u,v,x,y)=>hairBit(x*1.7,y*1.7,false)?pal.beardH:pal.beard);
+  for (const sd of [-1,1])                                                       // ears
+    pEllipse(H.x+sd*rx*0.97,H.y+ry*0.08,Math.max(1.1,rx*0.17),Math.max(1.6,ry*0.27),iz*0.998,(u)=>u*sd<-0.1?pal.skinD:pal.skin);
+  pEllipse(H.x,H.y,rx,ry,iz,(u,v,x,y)=>{
+    const napeY=pal.nape||(pal.curly?0.74:0.5);
+    if (v>napeY && Math.abs(u)<0.62){ if (pal.stub && bayer(x,y)<0.45+(v-napeY)*0.8) return pal.stub; return v>napeY+0.14 ? pal.skinS : pal.skinD; }   // nape (with stubble when pal.stub)
+    const bit=pal.wavy ? Math.sin(u*6+v*5+Math.sin(v*6+u*2)*1.2)>0.35 : pal.curly ? hairBit((u+3)*14,(v+3)*14,true) : hairBit((u+3)*22,(v+3)*5,false);
+    if (!bit && u*u+v*v>0.8) return pal.hairD;
+    if (bit || (v<-0.5 && bayer(x,y)>0.8)) return pal.hairH;
+    return pal.hair;
+  });
+  if (pal.tufts) for (const [tu,tv,tr] of [[-0.62,-0.86,0.3],[-0.12,-0.98,0.32],[0.42,-0.92,0.3],[0.82,-0.66,0.26]])   // messy tufts break the silhouette
+    pEllipse(H.x+tu*rx,H.y+tv*ry,Math.max(1.4,rx*tr),Math.max(1.4,ry*tr*0.8),iz*1.0004,(u,v,x,y)=>(v<-0.2&&u>-0.2)?pal.hairH:pal.hair);
+  if (pal.hoops) for (const sd of [-1,1]){                                       // small silver hoops
+    const ex=H.x+sd*rx*0.99, ey=H.y+ry*0.42, rr=Math.max(1,rx*0.075);
+    for (let k=0;k<12;k++){ const a=k/12*Math.PI*2; pDot(ex+Math.cos(a)*rr,ey+Math.sin(a)*rr,pal.metal,iz*1.002); }
+  }
+  if (pal.glasses) for (const sd of [-1,1])                                      // glasses temple arms over the ears
+    pLine(H.x+sd*rx*0.95,H.y-ry*0.02,H.x+sd*rx*0.88,H.y-ry*0.48,pal.metal,iz*1.002);
+}
+// pose: local anchor points in metres [f, r, u] relative to the cue ball centre on the felt
+const POSE = {
+  // right-handed stance: body sits left of the cue line, head over the cue, cue arm hangs over the cue
+  bridge:[-0.215,-0.03,0.016], wristL:[-0.27,-0.07,0.03], elbowL:[-0.47,-0.22,0.09], shL:[-0.68,-0.29,0.18],
+  head:[-0.53,-0.05,0.27], neckA:[-0.58,-0.06,0.22], neckB:[-0.66,-0.09,0.2], collar:[-0.665,-0.09,0.205],
+  back0:[-0.74,-0.1,0.18], back1:[-1.06,-0.1,0.1], shR:[-0.72,0.08,0.2], elbowR:[-0.96,0.05,0.44]
+};
+function drawPlayer3D(who,A,cg){
+  const pal=PALP[who], fx=Math.cos(A.a), fy=Math.sin(A.a), rx=-fy, ry=fx, bob=Math.sin(G.time*1.7)*0.003;
+  const Wp=p=>proj(A.x+fx*p[0]+rx*p[1], A.y+fy*p[0]+ry*p[1], p[2]+bob);
+  const parts=[];
+  const cap=(pa,pb,ra,rb,fn)=>{ if (pa&&pb) parts.push({iz:(pa.iz+pb.iz)/2, draw:()=>pCapsule(pa,pb,ra*pa.k,rb*pb.k,fn)}); };
+  const ell=(p,ex,ey,fn,dz=1)=>{ if (p) parts.push({iz:p.iz*dz, draw:()=>pEllipse(p.x,p.y,ex*p.k,ey*p.k,p.iz*dz,fn)}); };
+  const sleeve=(t,s)=> (s>0.4||Math.sin(t*24+s*2)>0.9) ? pal.shirtS : pal.shirt;                                // white shirt sleeve
+  const cuffed=(t,s)=> t<0.14 ? (Math.abs(s)<0.3&&t<0.08 ? pal.trim : pal.shirtS) : sleeve(t,s);               // t=0 at the wrist
+  const hand=(u,v,x,y)=> v>0.3 ? pal.skinS : (v<-0.25&&(x&1)) ? pal.skinD : pal.skin;
+  const vest=(t,s,x,y)=>{ const as=Math.abs(s);
+    if (t>0.55&&t<0.62) return as<0.14 ? (((x+y)&1)?pal.trim:pal.trimD) : pal.vestS;                          // back strap + buckle
+    if (as>0.84) return pal.trimD; if (as<0.04) return pal.vestD; if (s<-0.25&&s>-0.6) return bayer(x,y)>0.45?pal.vestH:pal.vest; if (as>0.7) return pal.vestD; return pal.vest; };   // gold piping at the edge
+  // left arm reaching to the bridge hand
+  const B=Wp(POSE.bridge), LW=Wp(POSE.wristL), LE=Wp(POSE.elbowL), LS=Wp(POSE.shL);
+  ell(B,0.05,0.034,hand,0.995);
+  cap(LW,LE,0.03,0.037,cuffed);
+  cap(LE,LS,0.038,0.046,sleeve);
+  // head (seen from behind), neck, collar
+  const H=Wp(POSE.head); if (H) parts.push({iz:H.iz, draw:()=>drawHeadBack(pal,H,0.1*H.k,0.116*H.k)});
+  cap(Wp(POSE.neckA),Wp(POSE.neckB),0.042,0.046,(t,s)=>s>0.3?pal.skinD:pal.skinS);
+  ell(Wp(POSE.collar),0.075,0.04,(u,v)=>v>0.2?pal.shirtS:pal.shirt);
+  // back of the waistcoat
+  cap(Wp(POSE.back0),Wp(POSE.back1),0.165,0.14,vest);
+  for (const sp of [POSE.shL,POSE.shR]) ell(Wp(sp),0.052,0.05,(u,v)=>u>0.35||v>0.4?pal.shirtS:pal.shirt);   // white shirt shoulders
+  // right (cue) arm: shoulder -> raised elbow -> hand gripping the cue butt
+  const RS=Wp(POSE.shR), RH=proj(cg.hand[0],cg.hand[1],cg.hand[2]+bob*0.5);
+  // elbow hangs straight above the gripping hand (slightly outward and back): one clean arm, upper arm down from the shoulder, forearm down to the cue butt
+  const RE=proj(cg.hand[0]+rx*0.045-fx*0.03, cg.hand[1]+ry*0.045-fy*0.03, cg.hand[2]+0.15+bob);
+  cap(RS,RE,0.046,0.04,(t,s)=>sleeve(1-t,s));
+  cap(RE,RH,0.038,0.032,(t,s)=>cuffed(1-t,s));
+  ell(RH,0.045,0.04,hand);
+  parts.sort((p,q)=>p.iz-q.iz); for (const p of parts) p.draw();
+}
+
+// ============================ 12. RENDERING (3D view, HUD, mini-map) ============================
+// Camera rigs. "aim" = behind Havit's back, rigidly attached to the aim line (instant cut between shots).
+const RIG = {
+  aim: {back:2.4,  side:0.2,  up:1.45, ahead:0.8,  F:430, cy:70},   // long lens from well behind: Havit reads at true proportions
+  roll:{back:2.6,  side:0.1,  up:2.0,  ahead:1.2,  F:300, cy:88},
+};
+function rigAt(A,r){ const fx=Math.cos(A.a), fy=Math.sin(A.a), rx=-fy, ry=fx;
+  return [A.x-fx*r.back+rx*r.side, A.y-fy*r.back+ry*r.side, r.up, A.x+fx*r.ahead, A.y+fy*r.ahead, 0, r.F, r.cy]; }
+function rigCamera(){
+  if (Scene.name==='title' || (G.phase==='over' && G.over && G.over.t>0.8)){
+    const th=Scene.t*0.12+0.6; setCam(P.L/2+Math.cos(th)*3.0, P.W/2+Math.sin(th)*2.1, 1.25, P.L/2, P.W/2, -0.1, 230); return; }
+  if (G.phase==='place'){ setCam(P.L/2, P.W/2+0.75, 2.25, P.L/2, P.W/2+0.02, 0, 200); return; }
+  const a=rigAt(G.anchor,RIG.aim);
+  if (G.phase==='roll' || G.phase==='over'){ const k=ease(clamp(G.rollT/1.1,0,1)), b=rigAt(G.anchor,RIG.roll); for (let i=0;i<8;i++) a[i]=lerp(a[i],b[i],k); }
+  a[0]=clamp(a[0],ROOM.x0+0.2,ROOM.x1-0.2); a[1]=clamp(a[1],ROOM.y0+0.2,ROOM.y1-0.2);   // never leave the room
+  setCam(...a);
+}
+// cue geometry from the anchor (cue ball + aim) and the stroke state
+function cueGeom(){
+  const ph=G.phase, A=G.anchor; let pull;
+  if (ph==='stroke'){ const k=clamp(G.stroke.t/G.stroke.dur,0,1); pull=G.stroke.pullM*(1-k*k)-0.012*k*k; }
+  else if (ph==='roll'||ph==='over') pull=-0.012-0.07*clamp(G.rollT/0.12,0,1);          // follow-through, "stay down"
+  else if (ph==='think') pull=0.04+Math.sin(G.time*3)*0.015;
+  else pull=0.015+G.aim.power*0.22;
+  const th=Math.max(A.elev,4)*Math.PI/180, fx=Math.cos(A.a), fy=Math.sin(A.a);
+  const dx=-Math.cos(th)*fx, dy=-Math.cos(th)*fy, dz=Math.sin(th);                     // tip -> butt
+  const back=P.R+0.004+pull, rx=-fy, ry=fx;
+  const tx_=A.x-dx*-back+rx*A.sa*P.R, ty_=A.y-dy*-back+ry*A.sa*P.R, tz_=P.R+dz*back+A.sb*P.R;
+  return {tx:tx_,ty:ty_,tz:tz_,dx,dy,dz, hand:[tx_+dx*1.0, ty_+dy*1.0, tz_+dz*1.0]};
+}
+function render3D(){
+  rigCamera();
+  R3.fill(C_CLEAR); ZB.fill(0);
+  const hideLamp=!(Scene.name==='title' || (G.phase==='over' && G.over && G.over.t>0.8));   // lamp only in the orbit shots
+  for (const poly of MESH){ if (poly.lamp && hideLamp) continue; drawPoly(poly); }
+  if (!hideLamp) for (const dx of [-0.6,0.6]) line3D(P.L/2+dx,P.W/2,LAMP.z1,P.L/2+dx,P.W/2,CEIL,COL.slate,0,0,0);
+  const w=G.world; if (!w) return;
+  const sl=[]; for (const b of w.balls) if (b.on) sl.push([b.x,b.y]); ballShadows(sl);
+  const live=Scene.name==='game';
+  if (live && G.calledPocket>=0 && ['aim','think','aiAim','stroke','roll'].includes(G.phase)){
+    const p=POCKETS[G.calledPocket]; circle3D(p.x,p.y,HR+0.002,p.hole+0.02+0.006*Math.sin(G.time*8),COL.gold);
+  }
+  for (const s of w.sinks){ const k=clamp(s.t/0.32,0,1), b=w.balls[s.n]; drawBall3D(s.n,b.ori,lerp(s.x,s.p.x,k),lerp(s.y,s.p.y,k),P.R*(1-2.4*k),1-0.5*k); }
+  for (const b of w.balls) if (b.on) drawBall3D(b.n,b.ori,b.x,b.y,P.R);
+  if (!live) return;
+  if (G.phase==='aim' && G.turn===0){
+    renderAimGuides3D();
+    if (G.ballInHand){ const c=w.balls[0]; circle3D(c.x,c.y,0.002,P.R+0.012+0.004*Math.sin(G.time*6),COL.gold,1); }
+  }
+  if (G.phase==='place') renderPlace3D();
+  if (['aim','think','aiAim','stroke','roll'].includes(G.phase) || (G.phase==='over' && G.over && G.over.t<=0.8)){
+    const cg=cueGeom();
+    drawPlayer3D(G.shooter===0?'havit':'rival', G.anchor, cg);
+    drawCue3D(cg);
+  }
+}
+function renderAimGuides3D(){
+  const w=G.world, cue=w.balls[0]; if (!cue.on) return;
+  const a=G.aim.angle, dx=Math.cos(a), dy=Math.sin(a), D=DIFFS[Settings.diff], Z=0.003;
+  const hit=castRay(w,cue.x,cue.y,dx,dy);
+  if (hit.t>=10){ const tX=dx>0?(P.L+0.05-cue.x)/dx:dx<0?(-0.05-cue.x)/dx:1e9, tY=dy>0?(P.W+0.05-cue.y)/dy:dy<0?(-0.05-cue.y)/dy:1e9; hit.t=Math.min(tX,tY); hit.pocket=true; }
+  const ex=cue.x+dx*hit.t, ey=cue.y+dy*hit.t, ph=(G.time*14)|0;
+  line3D(cue.x+dx*P.R*1.3,cue.y+dy*P.R*1.3,Z,ex-dx*P.R,ey-dy*P.R,Z,COL.white,3,-ph);
+  if (!hit.pocket){ drawBall3D(0,null,ex,ey,P.R,1,true); circle3D(ex,ey,Z,P.R,COL.white); }
+  if (hit.ball){
+    const T=hit.ball; let nx=T.x-ex, ny=T.y-ey; const nl=Math.hypot(nx,ny)||1; nx/=nl; ny/=nl;
+    const {targets}=shooterTargets(w,G.groups,G.turn), legal=G.isBreak||targets.includes(T), col=legal?COL.uigreen:COL.uired;
+    circle3D(T.x,T.y,Z,P.R+0.01,col);
+    const Lo=D.guideObj/200; line3D(T.x+nx*P.R,T.y+ny*P.R,Z,T.x+nx*(P.R+Lo),T.y+ny*(P.R+Lo),Z,col,4);
+    let tdx=dx-(dx*nx+dy*ny)*nx, tdy=dy-(dx*nx+dy*ny)*ny; const tl=Math.hypot(tdx,tdy);
+    if (tl>0.02 && D.guideCue>0){ tdx/=tl; tdy/=tl; const Lc=D.guideCue/200*tl; line3D(ex+tdx*P.R,ey+tdy*P.R,Z,ex+tdx*(P.R+Lc),ey+tdy*(P.R+Lc),Z,COL.cyan,3); }
+  } else if (!hit.pocket){
+    const d=dx*hit.nx+dy*hit.ny, rx=dx-2*d*hit.nx, ry=dy-2*d*hit.ny, Lr=Math.min(0.15,D.guideObj/400);
+    line3D(ex,ey,Z,ex+rx*Lr,ey+ry*Lr,Z,COL.mist,3);
+  }
+}
+function renderPlace3D(){
+  const p=placePos(), ok=validCuePos(G.world,p.x,p.y,G.kitchen);
+  if (G.kitchen) line3D(P.L/4,0,0.003,P.L/4,P.W,0.003,COL.gold,3);
+  drawBall3D(0,G.world.balls[0].ori,p.x,p.y,P.R,ok?1:0.6);
+  circle3D(p.x,p.y,0.003,P.R+0.012+0.004*Math.sin(G.time*8),ok?COL.uigreen:COL.uired);
+}
+
+// ---- 2D UI helpers (640x400 framebuffer) ----
+function drawBall(n,ori,cx,cy,rad,bright=1){
+  const ix=Math.round(cx), iy=Math.round(cy), ri=Math.ceil(rad), re=rad+0.35;
+  for (let dy=-ri; dy<=ri; dy++) for (let dx=-ri; dx<=ri; dx++){
+    const d2=dx*dx+dy*dy; if (d2>rad*rad) continue;
+    const nx=dx/re, ny=dy/re, nz2=1-nx*nx-ny*ny, nz=nz2>0?Math.sqrt(nz2):0, wz=-nz, o=ori||ICON_ORI;
+    const col=surface(n, o[0]*nx+o[3]*ny+o[6]*wz, o[1]*nx+o[4]*ny+o[7]*wz, o[2]*nx+o[5]*ny+o[8]*wz);
+    const x=ix+dx, y=iy+dy;
+    let sh=0.3+0.78*Math.max(0,nx*LIGHT[0]+ny*LIGHT[1]+nz*LIGHT[2]); if (d2>(rad-1.1)*(rad-1.1)) sh*=0.8;
+    const lv=SHADE_LV[clamp(Math.round((sh-0.3)/0.8*3+(bayer(x,y)-0.5)*0.8),0,3)]*bright, sp=nx*HALF[0]+ny*HALF[1]+nz*HALF[2];
+    let r=col[0]*lv, g=col[1]*lv, b=col[2]*lv;
+    if (sp>0.975){ r=g=b=250*bright; } else if (sp>0.94){ r+=(255-r)*0.35; g+=(255-g)*0.35; b+=(255-b)*0.35; }
+    pset(x,y,pack(clamp(r,0,255)|0,clamp(g,0,255)|0,clamp(b,0,255)|0));
+  }
+}
+const UI = { hits:[] };
+function button(label,x,y,w,h,action,sel){
+  const hov = mouse.x>=x&&mouse.x<x+w&&mouse.y>=y&&mouse.y<y+h;
+  bevelBox(x,y,w,h, hov||sel?COL.slate:COL.navy, hov||sel?COL.gold:COL.steel, COL.ink);
+  textC(label,x+w/2,y+(h-7)/2|0, hov||sel?COL.goldL:COL.silver,1);
+  UI.hits.push({x,y,w,h,action});
+}
+// mini-map: tiny top-down view of the whole table in the top-left corner
+const MM={x:456,y:288,s:62};   // v3.0: bottom-right corner (was top-left)   // v2.1: was 48 px/m
+const mmW=Math.round((P.L+0.24)*MM.s), mmH=Math.round((P.W+0.24)*MM.s);
+const mmX=x=>MM.x+(x+0.12)*MM.s, mmY=y=>MM.y+(y+0.12)*MM.s;
+const inMiniMap=(x,y)=>x>=MM.x-3&&x<MM.x+mmW+3&&y>=MM.y-3&&y<MM.y+mmH+3;
+const BALL_PK=BALL_RGB.map(c=>pack(c[0],c[1],c[2]));
+function renderMiniMap(){
+  const w=G.world, s=MM.s;
+  bevelBox(MM.x-3,MM.y-3,mmW+6,mmH+6,COL.ink,COL.gold,COL.goldD);
+  fillRect(MM.x,MM.y,mmW,mmH,COL.woodM);
+  fillRect(mmX(-P.CUSH_W),mmY(-P.CUSH_W),(P.L+2*P.CUSH_W)*s,(P.W+2*P.CUSH_W)*s,COL.cush);
+  fillRect(mmX(0),mmY(0),P.L*s,P.W*s,COL.feltM);
+  for (const p of POCKETS) circleFill(mmX(p.x),mmY(p.y),p.hole*s,COL.hole);
+  for (let k=1;k<8;k++) if (k!==4){ pset(mmX(P.L*k/8),mmY(-0.083),COL.ivory); pset(mmX(P.L*k/8),mmY(P.W+0.083),COL.ivory); }
+  if (G.phase==='place' && G.kitchen) for (let y=mmY(0); y<mmY(P.W); y+=2) pset(mmX(P.L/4),y,COL.gold);
+  const cue=w.balls[0];
+  if (Scene.name==='game' && ['aim','think','aiAim','stroke'].includes(G.phase) && cue.on){
+    const a=G.aim.angle, dx=Math.cos(a), dy=Math.sin(a), hit=castRay(w,cue.x,cue.y,dx,dy), t=Math.min(hit.t,3.2);
+    line(mmX(cue.x),mmY(cue.y),mmX(cue.x+dx*t),mmY(cue.y+dy*t),COL.white,2);
+    if (hit.t<10) ring(mmX(cue.x+dx*t),mmY(cue.y+dy*t),2.6,COL.white);
+    // Havit / rival marker: where the shooter stands
+    const bx=mmX(cue.x-dx*0.5), by=mmY(cue.y-dy*0.5); circleFill(bx,by,2,G.turn===0?COL.gold:COL.mist); pset(bx,by,COL.ink);
+  }
+  if (G.calledPocket>=0){ const p=POCKETS[G.calledPocket]; ring(mmX(p.x),mmY(p.y),p.hole*s+1.5,COL.gold); }
+  for (const b of w.balls){ if (!b.on || (G.phase==='place' && b.n===0)) continue;
+    const x=mmX(b.x), y=mmY(b.y);
+    circleFill(x,y,3.1,COL.ink);                                  // outline
+    circleFill(x,y,2.4,b.n>=9?COL.white:BALL_PK[b.n]);
+    if (b.n>=9) fillRect(Math.round(x)-2,Math.round(y)-1,5,3,BALL_PK[b.n]);   // stripe band
+    if (b.n===8) pset(x,y,COL.white);
+    else if (b.n>0 && b.n<8) pset(x-1,y-1,0xffffffff);
+  }
+  if (G.phase==='place'){ const p=placePos(); circleFill(mmX(p.x),mmY(p.y),3.1,COL.ink); circleFill(mmX(p.x),mmY(p.y),2.4,COL.white); }
+}
+function renderHUD(){
+  fillRect(0,0,VW,44,COL.navy); fillRect(0,43,VW,1,COL.goldD); fillRect(0,44,VW,1,COL.ink);
+  const w=G.world;
+  for (let p=0;p<2;p++){
+    const x=p===0?4:404, act=G.turn===p && G.phase!=='over', g=G.groups[p];
+    bevelBox(x,4,232,36, act?COL.slate:COL.navy, act?COL.gold:COL.steel, COL.ink);
+    if (act && ((G.time*2)|0)%2===0){ const ax=p===0?x+6:x+222; for (let i=0;i<4;i++) fillRect(p===0?ax+i:ax-i, 12-3+i, 1, 7-2*i, COL.gold); }
+    if (G.solo && p===1){                                   // practice: the right panel shows the session stats instead of a rival
+      text('PRACTICE - 9-BALL',x+14,9,COL.goldL,1,COL.ink); const st1=G.stats[0];
+      text('SHOTS '+st1.shots+'  POTTED '+st1.pots+'  BEST RUN '+st1.best,x+14,22,COL.white,1);
+      circleFill(x+213,21,13,COL.ink); drawBall(9,null,x+213,21,11); continue; }
+    const nm = p===0 ? 'HAVIT' : 'AFEK · '+DIFFS[Settings.diff].name;
+    text(nm, x+14, 9, act?COL.goldL:COL.silver, 1, COL.ink);
+    const cl = g && isCleared(w,g);
+    text(G.mode==='9' ? (act ? 'NEXT BALL: '+lowestOn(w) : '9-BALL') : !g ? 'OPEN TABLE' : cl ? 'ON THE 8-BALL' : g, x+14, 22, G.mode==='9'?(act?COL.uigreen:COL.mist):!g?COL.mist:cl?COL.uigreen:COL.white, 1);
+    const st=G.stats[p]; text('RUN '+st.run, x+142, 9, COL.mist);
+    { const fx=x+198, fy=6; fillRect(fx-1,fy-1,32,32,act?COL.gold:COL.steel); fillRect(fx,fy,30,30,COL.ink);
+      let mood = G.phase==='over' ? (G.over&&G.over.winner===p?'happy':'sad') : 'neutral', open=false;
+      const bc=(p===0?Cam:ACam).cur; if (bc && bc.t<bc.dur){ mood = (bc.hard&&p===0)?'wow' : bc.mood==='good'?'happy' : bc.mood==='bad'?'sad' : 'neutral'; open=((G.time*9)|0)%2===0; }   // Havit's face follows his comment
+      blit(p===0?makeHavit(30,mood,open):makeAfek(30,mood),fx,fy); }
+    if (G.mode==='9' && act){ for (let n=1;n<=9;n++){ const bx=x+100+(n-1)*10-(n>=0?0:0), by=26; if (w.balls[n].on) drawBall(n,null,bx,by,3.8); else ring(bx,by,3.5,COL.steel); } }
+    if (g){
+      const nums = g==='solids'?[1,2,3,4,5,6,7]:[9,10,11,12,13,14,15];
+      nums.forEach((n,i)=>{ const bx=x+100+i*10, by=26; if (w.balls[n].on) drawBall(n,null,bx,by,3.8); else ring(bx,by,3.5,COL.steel); });
+      if (cl) drawBall(8,null,x+172,26,3.8);
+    }
+  }
+  textC('HAVIT PRO POOL',320,5,COL.gold,1);
+  let status='', sub='';
+  switch(G.phase){
+    case 'aim': status = G.isBreak ? 'YOUR BREAK, HAVIT' : 'YOUR SHOT, HAVIT'; if (G.ballInHand) sub='BALL IN HAND - B / CLICK CUE BALL TO MOVE'; if (G.turn===0 && G.aimLocked) sub='AIM LOCKED - HOLD + DRAG DOWN FOR POWER, RELEASE TO SHOOT'; break;
+    case 'place': status='PLACE THE CUE BALL'; sub = G.kitchen ? 'BEHIND THE HEAD STRING - CLICK TO DROP' : 'ANYWHERE - CLICK TO DROP (ESC CANCELS)'; break;
+    case 'think': status='AFEK THINKING'+'...'.slice(0,((G.time*3)|0)%4); break;
+    case 'aiAim': case 'stroke': status = G.turn===0?'SHOOTING':'AFEK SHOOTING'; break;
+    case 'roll': status='BALLS ROLLING'; break;
+    case 'over': status='GAME OVER'; break;
+  }
+  textC(status,320,18,COL.white,1);
+  if (G.calledPocket>=0 && G.phase!=='over') sub='CALL: '+POCKETS[G.calledPocket].name+(G.turn===0?' (C)':'');
+  if (sub) textC(sub,320,30,COL.cyan,1);
+  // power bar (left)
+  textC('POWER',21,74,COL.silver,1,COL.ink);
+  bevelBox(13,84,16,222,COL.ink,COL.steel,COL.slate);
+  const pw=G.aim.power, segs=27;
+  for (let i=0;i<segs;i++){ const y=302-i*8, f=i/(segs-1); if (pw<=0.005 || (f>pw && i>0)) continue;
+    fillRect(15,y-5,12,6, f<0.45?COL.uigreen:f<0.7?COL.gold:f<0.88?0xff1a7af0:COL.uired); }
+  textC(Math.round(pw*100)+'%',21,312,COL.white,1,COL.ink);
+  // spin widget + elevation (right)
+  const sx=619, sy=104, sr=17;
+  fillRect(598,70,42,136,COL.navy); frameRect(598,70,42,136,COL.steel);
+  textC('SPIN',sx,76,COL.silver);
+  for (let dy=-sr; dy<=sr; dy++) for (let dx=-sr; dx<=sr; dx++){ const d2=dx*dx+dy*dy; if (d2>sr*sr) continue;
+    const l=0.75+0.25*(-dx-dy)/sr*0.7-(d2>(sr-1.5)*(sr-1.5)?0.2:0)+(bayer(sx+dx,sy+dy)-0.5)*0.12; pset(sx+dx,sy+dy, l>0.85?COL.white:l>0.68?COL.ivory:COL.silver); }
+  ring(sx,sy,sr+1,COL.ink); ring(sx,sy,0.5/0.55*sr,COL.mist,2);
+  line(sx-sr+3,sy,sx+sr-3,sy,COL.silver,1); line(sx,sy-sr+3,sx,sy+sr-3,COL.silver,1);
+  const mx=sx+G.aim.a/0.55*sr, my=sy-G.aim.b/0.55*sr; circleFill(mx,my,2.2,COL.uired); pset(mx-1,my-1,0xff8080ff);
+  text('WASD',sx-11,126,COL.mist);
+  textC('ELEV',sx,146,COL.silver); textC(Math.round(G.aim.elev)+'°',sx,158,COL.white);
+  const ex=628, ey=184, ea=G.aim.elev*Math.PI/180;
+  fillRect(602,ey+4,34,1,COL.feltL); circleFill(ex,ey,3.5,COL.ivory);
+  line(ex-5*Math.cos(ea),ey-5*Math.sin(ea),ex-26*Math.cos(ea),ey-26*Math.sin(ea),COL.woodH);
+  text('Q/E',sx-8,194,COL.mist);
+  renderMiniMap();
+  if (G.phase==='aim' && G.turn===0 && G.ballInHand) button('MOVE CUE BALL (B)',MM.x,MM.y-24,mmW,16,enterPlace);
+  const hint = G.aimLocked ? 'AIM LOCKED   HOLD LEFT + DRAG DOWN: POWER   RELEASE: SHOOT   RIGHT CLICK: UNLOCK'
+             : locked() ? 'MOUSE: AIM   LEFT CLICK: LOCK AIM   ARROWS/Z X: AIM   ESC: FREE MOUSE'
+                        : 'MOUSE OR ARROWS: AIM   LEFT CLICK: LOCK AIM, THEN DRAG DOWN FOR POWER   H: HELP';
+  text(hint, 8, 389, COL.silver, 1, COL.ink);
+}
+function renderBanner(){
+  if (!G.banner) return;
+  const b=G.banner, wd=Math.max(textW(b.text,2), b.sub?textW(b.sub,1):0)+24, h=b.sub?40:28, x=320-wd/2|0, y=150-h/2|0;
+  bevelBox(x,y,wd,h,COL.navy,b.col||COL.gold,COL.ink); frameRect(x+2,y+2,wd-4,h-4,COL.slate);
+  textC(b.text,320,y+7,b.col||COL.goldL,2,COL.ink);
+  if (b.sub) textC(b.sub,320,y+26,COL.silver,1);
+}
+function renderGame(){
+  UI.hits.length=0;
+  render3D(); upscale(); TGT=fb32;
+  renderHUD();
+  renderBanner();
+  renderCam();
+  if (G.paused) renderPause();
+  if (G.phase==='over') renderGameOver();
+  if (G.help) renderHelp();
+}
+function renderPause(){
+  dimAll(0.45); UI.hits.length=0;
+  bevelBox(220,120,200,150,COL.navy,COL.gold,COL.ink);
+  textC('PAUSED',320,134,COL.goldL,2,COL.ink);
+  button('RESUME',250,162,140,20,()=>{G.paused=false;});
+  button('RESTART RACK',250,188,140,20,()=>{G.paused=false; newGame(0);});
+  button('HOW TO PLAY',250,214,140,20,()=>{G.help=true;});
+  button('MAIN MENU',250,240,140,20,()=>{G.paused=false; Scene.name='title'; Cam.clear(); ACam.clear();});
+}
+function renderGameOver(){
+  const o=G.over; if (!o || o.t<1.2) return;
+  dimAll(0.55); UI.hits.length=0;
+  bevelBox(150,80,340,230,COL.navy,COL.gold,COL.ink);
+  const youWin=o.winner===0;
+  textC(G.solo?'RACK CLEARED!':youWin?'HAVIT WINS!':'AFEK WINS',320,96,youWin?COL.uigreen:COL.uired,3,COL.ink);
+  wrap(o.reason,50).forEach((l,i)=>textC(l,320,126+i*10,COL.silver));
+  const rows=[['','HAVIT','AFEK'],['SHOTS',G.stats[0].shots,G.stats[1].shots],['BALLS POTTED',G.stats[0].pots,G.stats[1].pots],['FOULS',G.stats[0].fouls,G.stats[1].fouls],['BEST RUN',G.stats[0].best,G.stats[1].best]];
+  rows.forEach((r,i)=>{ const y=152+i*14; text(r[0],170,y,COL.mist); textC(r[1],360,y,i?COL.white:COL.gold); textC(r[2],440,y,i?COL.white:COL.gold); });
+  spotlight(160,250,40,40,youWin); blit(makeHavit(40,youWin?'happy':'sad'),160,250); frameRect(158,248,44,44,youWin?COL.gold:COL.steel);
+  if (!G.solo){ spotlight(440,250,40,40,!youWin); blit(makeAfek(40,youWin?'sad':'happy'),440,250); frameRect(438,248,44,44,youWin?COL.steel:COL.gold); }
+  button('PLAY AGAIN',212,258,104,22,()=>newGame(G.solo?0:1-G.breaker));
+  button('MAIN MENU',324,258,104,22,()=>{ Scene.name='title'; Cam.clear(); ACam.clear(); });
+}
+const HELP_LINES = [
+  ['HOW TO PLAY - YOU ARE HAVIT', COL.goldL],
+  ['',0],
+  ['AIM: MOVE THE MOUSE LEFT / RIGHT. THE FIRST CLICK ON THE TABLE GRABS', COL.white],
+  ['     THE MOUSE (NO CURSOR, NO SCREEN EDGE) - ESC LETS IT GO.', COL.white],
+  ['     KEYS: TAP OR HOLD LEFT/RIGHT ARROWS (OR Z / X). SHIFT = FINE.', COL.white],
+  ['     CLICK THE MINI-MAP (BOTTOM RIGHT) TO POINT THE CUE AT A SPOT.', COL.white],
+  ['SHOOT: 1) CLICK THE LEFT BUTTON TO LOCK THE AIM PATH. 2) HOLD THE', COL.white],
+  ['       LEFT BUTTON AND DRAG DOWN FOR POWER, RELEASE TO STRIKE.', COL.white],
+  ['       RIGHT CLICK CANCELS A PULL, OR UNLOCKS THE AIM. SPACE: LOCK,', COL.white],
+  ['       THEN HOLD SPACE TO CHARGE THE POWER BAR, RELEASE TO STRIKE.', COL.white],
+  ['SPIN: W/A/S/D OR CLICK THE SPIN BALL. R RESETS. Q/E: CUE ELEVATION.', COL.white],
+  ['BALL IN HAND: PRESS B (OR CLICK THE CUE BALL) AND CLICK TO PLACE IT.', COL.white],
+
+  ['RULES (WPA): BREAK FROM BEHIND THE HEAD STRING. TABLE IS OPEN', COL.cyan],
+  ['UNTIL SOMEONE POTS A BALL AFTER THE BREAK - THAT GROUP IS THEIRS.', COL.cyan],
+  ['HIT YOUR OWN GROUP FIRST; A BALL MUST BE POTTED OR ANY BALL MUST', COL.cyan],
+  ['HIT A RAIL AFTER CONTACT. FOULS GIVE BALL IN HAND ANYWHERE.', COL.cyan],
+  ['CLEAR YOUR GROUP, THEN POT THE 8 IN THE CALLED POCKET (C).', COL.cyan],
+  ['POTTING THE 8 EARLY, IN THE WRONG POCKET OR WITH A FOUL LOSES.', COL.cyan],
+  ['9-BALL: HIT THE LOWEST BALL FIRST. ANY POT KEEPS YOUR TURN. POT', COL.goldL],
+  ['THE 9 LEGALLY TO WIN (COMBOS COUNT). FOUL = BALL IN HAND.', COL.goldL],
+  ['',0],
+  ['M: SOUND   ESC: PAUSE   CLICK OR PRESS ANY KEY TO CLOSE', COL.gold],
+];
+function renderHelp(){
+  dimAll(0.4); UI.hits.length=0;
+  bevelBox(30,50,580,300,COL.navy,COL.gold,COL.ink);
+  HELP_LINES.forEach(([s,c],i)=>{ if (s) (i===0?textC(s,320,64,c,2,COL.ink):text(s,48,84+i*14,c)); });
+}
+
+// ---- title scene: the 3D room slowly orbiting behind the menu ----
+const Scene = { name:'title', sel:0, t:0 };
+function titleMenu(){
+  if (Scene.sub==='9') return [                           // 9-BALL submenu
+    {label:'VS AFEK', act:()=>{ Scene.sub=null; Scene.name='game'; newGame(0,'9',false); }},
+    {label:'SOLO PRACTICE', act:()=>{ Scene.sub=null; Scene.name='game'; newGame(0,'9',true); }},
+    {label:'BACK', act:()=>{ Scene.sub=null; Scene.sel=1; }},
+  ];
+  return [
+    {label:'8-BALL', act:()=>{ Scene.name='game'; newGame(0,'8',false); }},
+    {label:'9-BALL', act:()=>{ Scene.sub='9'; Scene.sel=0; }},
+    {adj:true, label:'DIFFICULTY: '+DIFFS[Settings.diff].name, act:(d=1)=>{ Settings.diff=(Settings.diff+d+4)%4; saveSettings(); }},
+    {label:'GRAPHICS: '+(Settings.gfx?'HIGH':'STANDARD'), act:()=>{ Settings.gfx=Settings.gfx?0:1; saveSettings(); applyQuality(); }},
+    {label:'SOUND: '+(Settings.sound?'ON':'OFF'), act:()=>{ Settings.sound=!Settings.sound; saveSettings(); }},
+    {label:'HOW TO PLAY', act:()=>{ G.help=true; }},
+  ];
+}
+function renderTitle(dt){
+  UI.hits.length=0;
+  render3D(); upscale(); TGT=fb32; dimAll(0.6);
+  logoText('HAVIT',40,30,7);
+  text('PROFESSIONAL POOL',40,96,COL.white,2,COL.ink);
+  fillRect(40,118,250,1,COL.gold); fillRect(40,119,250,1,COL.goldD);
+  const items=titleMenu();
+  items.forEach((it,i)=>{
+    const y=128+i*22, sel=Scene.sel===i, wd=textW(it.label,2)+28;
+    if (sel){ bevelBox(36,y-4,wd,20,COL.slate,COL.gold,COL.ink); for (let k=0;k<5;k++) fillRect(42+k,y+2+k,1,10-2*k,COL.gold); }
+    text(it.label,56,y,sel?COL.goldL:COL.silver,2,COL.ink);
+    UI.hits.push({x:36,y:y-4,w:Math.max(wd,240),h:20,action:()=>it.act(1),hover:()=>{ Scene.sel=i; }});
+  });
+  const px=450, py=30;
+  fillRect(px-6,py-6,140,140,COL.goldD); fillRect(px-4,py-4,136,136,COL.gold); fillRect(px-2,py-2,132,132,COL.ink);
+  spotlight(px,py,128,128,false);
+  const tt=Scene.t%7, tex=tt>4.6&&tt<6.2?'happy':'neutral';
+  blit(makeHavit(128,tex,tex==='happy'&&tt<5.4&&((Scene.t*8)|0)%2===0,(Scene.t%3.7)<0.12),px,py);
+  for (const [cx,cy] of [[px-6,py-6],[px+133,py-6],[px-6,py+133],[px+133,py+133]]) fillRect(cx,cy,1,1,COL.goldL);
+  bevelBox(px-6,py+140,140,24,COL.navy,COL.gold,COL.ink);
+  textC('HAVIT',px+64,py+145,COL.goldL,2,COL.ink);
+  textC('YOU PLAY AS HAVIT',px+64,py+172,COL.silver,1,COL.ink);
+  { const ax=px+8, ay=py+196, tt2=Scene.t%6, mood=tt2>3.6&&tt2<5?'happy':'neutral';           // the rival
+    fillRect(ax-3,ay-3,70,70,COL.steel); fillRect(ax-2,ay-2,68,68,COL.ink); spotlight(ax,ay,64,64,false);
+    blit(makeAfek(64,mood,false,(Scene.t%4.3)<0.12),ax,ay);
+    text('VS',ax+76,ay+10,COL.gold,2,COL.ink); text('AFEK',ax+76,ay+30,COL.white,2,COL.ink); text('YOUR RIVAL',ax+76,ay+50,COL.mist,1,COL.ink); }
+  text('V3.2 3D',VW-46,VH-12,COL.mist);
+  text('ARROWS + ENTER OR MOUSE',40,300,COL.mist,1,COL.ink);
+  if (G.help) renderHelp();
+}
+function logoText(str,x,y,sc){
+  const rowsCol=[COL.goldL,COL.goldL,COL.gold,COL.gold,COL.gold,COL.goldD,COL.goldD];
+  const each=(fn)=>{ let cx=x; for (const ch of str){ const g=FONT[ch]; for (let r=0;r<7;r++) for (let c=0;c<5;c++) if (g[r]&(16>>c)) fn(cx+c*sc,y+r*sc,r); cx+=6*sc; } };
+  each((px,py)=>fillRect(px+4,py+5,sc,sc,COL.ink));
+  each((px,py)=>fillRect(px-2,py-2,sc+4,sc+4,COL.ink));
+  each((px,py,r)=>{ fillRect(px,py,sc,sc,rowsCol[r]); fillRect(px,py,sc,1,r<2?COL.white:COL.goldL); fillRect(px,py+sc-1,sc,1,COL.goldD); });
+}
+
+// ============================ 13. GAME FLOW ============================
+const G = {
+  world:null, turn:0, groups:[null,null], isBreak:true, breaker:0,
+  phase:'aim', ballInHand:false, kitchen:false,
+  aim:{angle:0,power:0,a:0,b:0,elev:0},
+  dragging:false, dragStart:null, charging:false, chargeT:0, spinDrag:false,
+  stroke:null, pending:null, manualCall:-1, calledPocket:-1, shotInfo:null,
+  banner:null, stats:null, over:null, ai:null, aiAnim:null, acc:0, time:0, paused:false, help:false,
+  names:['HAVIT','AFEK'], announcedEight:[false,false], mode:'8', solo:false,
+  anchor:{x:0.5,y:0.635,a:0,elev:0,sa:0,sb:0}, shooter:0, rollT:0, placeFrom:null
+};
+function mkStats(){ return {shots:0,pots:0,fouls:0,run:0,best:0}; }
+function banner(text,sub,col,dur=1.8){ G.banner={text,sub,col,t:dur}; }
+function syncAnchor(){ const c=G.world.balls[0]; G.anchor={x:c.x,y:c.y,a:G.aim.angle,elev:G.aim.elev,sa:G.aim.a,sb:G.aim.b}; G.shooter=G.turn; }
+function newGame(breaker,mode=G.mode,solo=G.solo){
+  G.mode=mode; G.solo=!!solo; if (G.solo) breaker=0; G.names=G.solo?['HAVIT','']:['HAVIT','AFEK'];
+  G.world=createWorld(); rackBalls(G.world,G.mode);
+  G.world.hooks={ bb:v=>SFX.play('ball',v/4), cush:v=>SFX.play('cush',v/4), pocket:()=>SFX.play('pocket') };
+  G.groups=[null,null]; G.isBreak=true; G.breaker=breaker; G.turn=breaker; G.stats=[mkStats(),mkStats()];
+  G.over=null; G.paused=false; G.ballInHand=true; G.kitchen=true; G.announcedEight=[false,false];
+  G.aim={angle:0,power:0,a:0,b:0,elev:0};
+  Cam.clear(); ACam.clear(); Commentary.reset();
+  startTurn();
+}
+// point the cue at the nearest legal ball (or the rack apex on the break) at the start of Havit's turn
+function autoAim(){
+  const w=G.world, cue=w.balls[0]; let best=null, bd=1e9;
+  const list = G.isBreak ? w.balls.filter(b=>b.on&&b.n!==0) : shooterTargets(w,G.groups,G.turn).targets;
+  for (const b of list){ const d=G.isBreak ? Math.hypot(b.x-P.L*0.75,b.y-P.W/2) : Math.hypot(b.x-cue.x,b.y-cue.y); if (d<bd){ bd=d; best=b; } }
+  if (best) G.aim.angle=Math.atan2(best.y-cue.y,best.x-cue.x);
+}
+function startTurn(){
+  G.manualCall=-1; G.calledPocket=-1; G.aim.power=0; G.dragging=false; G.charging=false; G.spinDrag=false; G.aimLocked=false;
+  const w=G.world, cue=w.balls[0];
+  if (G.ballInHand && !cue.on){
+    const p=findFreeSpot(w,P.L*0.2,P.W/2,G.kitchen); cue.x=p.x; cue.y=p.y; cue.on=true; cue.vx=cue.vy=cue.wx=cue.wy=cue.wz=0;
+  }
+  if (G.turn===0){ G.phase='aim'; autoAim(); }
+  else { G.phase='think'; G.ai={gen:aiPlan(), t:0, done:false, shot:null}; G.aim.a=0; G.aim.b=0; G.aim.elev=0; autoAim(); }
+  syncAnchor();
+}
+function needsCall(){ const g=G.groups[G.turn]; return !G.isBreak && g && isCleared(G.world,g); }
+function updateAutoCall(){
+  if (!needsCall()){ G.calledPocket=-1; return; }
+  if (G.manualCall>=0){ G.calledPocket=G.manualCall; return; }
+  const w=G.world, cue=w.balls[0], a=G.aim.angle, hit=castRay(w,cue.x,cue.y,Math.cos(a),Math.sin(a));
+  if (hit.ball && hit.ball.n===8){
+    const ex=cue.x+Math.cos(a)*hit.t, ey=cue.y+Math.sin(a)*hit.t, T=hit.ball; let nx=T.x-ex, ny=T.y-ey; const l=Math.hypot(nx,ny)||1; nx/=l; ny/=l;
+    let best=-1, bc=-2; for (const p of POCKETS){ let px=p.ax-T.x, py=p.ay-T.y; const pl=Math.hypot(px,py); const c=(px*nx+py*ny)/pl; if (c>bc){ bc=c; best=p.id; } }
+    G.calledPocket=best;
+  }
+}
+function beginStroke(shot){
+  G.pending=shot; G.phase='stroke';
+  const p=vToPower(shot.V);
+  G.stroke={t:0, dur:0.16-0.08*p, pullM:0.015+p*0.22};
+}
+function doStrike(){
+  const w=G.world, cue=w.balls[0], shot=G.pending;
+  w.rec=newRec(); for (const b of w.balls){ b.cush=0; b.hit=false; }
+  const g=G.groups[G.turn];
+  G.shotInfo={shooter:G.turn, isBreak:G.isBreak, lowest:lowestOn(w), called:shot.called, cleared:!!g && isCleared(w,g), safety:!!shot.safety, sx:cue.x, sy:cue.y};
+  syncAnchor(); G.rollT=0;                                    // freeze the camera/player anchor for the roll
+  strike(cue, shot.angle, shot.V, shot.a, shot.b, shot.elev);
+  SFX.play('cue', shot.V/P.VMAX);
+  G.ballInHand=false; G.phase='roll'; G.acc=0; G.stats[G.turn].shots++; G.aim.power=0;
+}
+function respotEight(n=8){
+  const w=G.world, e=w.balls[n]; let x=P.L*0.75; const y=P.W/2;
+  const free=(x)=>!w.balls.some(b=>b.on&&b.n!==n&&Math.hypot(b.x-x,b.y-y)<2*P.R+0.001);
+  while (!free(x) && x<P.L-P.R) x+=0.003;
+  if (!free(x)){ x=P.L*0.75; while(!free(x) && x>P.R) x-=0.003; }
+  e.x=x; e.y=y; e.on=true; e.vx=e.vy=e.wx=e.wy=e.wz=0;
+}
+function resolveShot(){
+  const w=G.world, rec=w.rec, s=G.shotInfo, me=s.shooter, opp=1-me, nm=G.names[me];
+  const out=evaluateShot({groups:G.groups, shooter:me, isBreak:s.isBreak, cleared:s.cleared, called:s.called, lowest:s.lowest}, rec);
+  const objPot=rec.pocketed.filter(p=>p.n!==0), st=G.stats[me];
+  const myG = G.groups[me] || out.assign;
+  const ownPots = objPot.filter(p=> myG ? groupOf(p.n)===myG : p.n!==8).length;
+  st.pots += objPot.filter(p=>p.n!==8 && (!myG || groupOf(p.n)===myG)).length;
+  if (out.foul) st.fouls++;
+  // --- commentary (Havit-Cam): Havit reacts to his own shots ('me') and to the rival's ('rival') ---
+  const cueB=w.balls[0], pc=cueB.on ? proj(cueB.x,cueB.y,P.R) : null, side=(pc && pc.x>RW/2) ? 'left' : 'right';
+  const own=objPot.filter(p=>p.n!==8 && (!myG || groupOf(p.n)===myG));
+  const cueTravel=cueB.hit ? Math.hypot(cueB.hx-s.sx,cueB.hy-s.sy) : 0;
+  const hard = !s.isBreak && !out.foul && !out.lose && own.length>0 &&      // impressive shot: either player
+    (own[0].cush>0 || own[0].n!==rec.firstHit || objPot.length>=2 || rec.firstCut>50 || own[0].dist>1.4 || cueTravel+own[0].dist>2.1);
+  let ck='miss', cv={P:nm}, cm='bad', force=false;          // cm = mood from the SHOOTER's point of view
+  if (out.win){ ck='win'; cm='good'; force=true; }
+  else if (out.lose){ ck='lose'; cv.R=out.reason; cm='bad'; force=true; }
+  else if (hard){ ck='hard'; cm='good'; force=true; }
+  else if (s.isBreak){
+    if (out.rerack){ ck='illegal'; } else if (rec.scratch){ ck='breakScratch'; }
+    else if (objPot.length>=2){ ck='breakBig'; cv.K=objPot.length; cm='good'; } else if (objPot.length===1){ ck='breakOne'; cm='good'; } else { ck='breakDry'; cm='neutral'; }
+  } else if (out.foul){ if (rec.scratch) ck='scratch'; else { ck='foul'; cv.R=out.reason; } }
+  else if (objPot.length){
+    cm='good';
+    if (!own.length){ ck='helped'; cm='bad'; }
+    else if (objPot.length>=2) ck='multi'; else if (own[0].n!==rec.firstHit) ck='combo'; else if (own[0].cush>0) ck='bank';
+    else if (rec.firstCut>55) ck='cut'; else if (own[0].dist>1.4) ck='long';
+    else if (st.run+ownPots>=3){ ck='run'; cv.K=st.run+ownPots; } else ck='pot';
+  } else {
+    if (rec.jaw.size && [...rec.jaw].some(n=>n!==0)) ck='rattle'; else if (s.safety){ ck='safety'; cm='neutral'; }
+  }
+  if (['cut','long','bank','combo','multi','run','breakBig','breakOne'].includes(ck)) ck='pot';   // every legal pot uses the 'pot' lines
+  const mood = ck==='hard' ? 'good' : me===0 ? cm : 'neutral';
+  if (!(G.solo && me!==0)) Commentary.offer(ck,cv,mood,{force,hard,who:me===0?'me':'rival'});
+  // Afek's own bubble: his own shots, and Havit's pots (hard / ordinary) and easy misses. 'Easy miss' is deliberately crude: any non-safety miss, 70 % of the time.
+  if (G.solo){} else if (me===1){ if (ck==='hard'||ck==='pot') Commentary.offer('own',{},'good',{force:ck==='hard',hard:ck==='hard',who:'afek'}); }
+  else if (ck==='hard') Commentary.offer('hard',{},'bad',{force:true,who:'afek'});
+  else if (ck==='pot') Commentary.offer('pot',{},'bad',{who:'afek'});
+  else if (ck==='miss' && !s.safety && Math.random()<0.7) Commentary.offer('miss',{},'good',{force:true,who:'afek'});
+  // --- apply outcome ---
+  if (out.rerack){
+    banner('RE-RACK', out.reason+' - '+G.names[opp]+' BREAKS', COL.uired); SFX.play('foul');
+    rackBalls(w); G.turn=opp; G.isBreak=true; G.ballInHand=true; G.kitchen=true; st.run=0; startTurn(); return;
+  }
+  if (out.win||out.lose){ gameOver(out.win?me:opp, out.win ? (G.mode==='9' ? (G.solo ? 'YOU CLEARED THE RACK IN '+G.stats[0].shots+' SHOTS.' : G.names[me]+' POTS THE 9-BALL.') : G.names[me]+' POTS THE 8-BALL IN THE CALLED POCKET.') : out.reason); return; }
+  if (out.respot8) respotEight(8);
+  if (out.respot){ respotEight(out.respot); if (!out.foul) banner('9-BALL RE-SPOTTED','NOT POTTED DIRECTLY BY THE CUE BALL',COL.gold,1.6); }
+  if (out.assign){ G.groups[me]=out.assign; G.groups[opp]=otherGroup(out.assign); }
+  G.isBreak=false;
+  if (out.foul){
+    st.run=0; if (!G.solo) G.turn=opp; G.ballInHand=true; G.kitchen=false; SFX.play('foul');
+    banner('FOUL', out.reason+' - BALL IN HAND FOR '+G.names[G.solo?0:opp], COL.uired);
+  } else if (out.cont){
+    st.run+=ownPots; st.best=Math.max(st.best,st.run);
+  } else {
+    st.run=0; if (!G.solo){ G.turn=opp; banner(G.turn===0?"HAVIT'S TURN":"AFEK'S TURN", null, COL.gold, 1.2); } else banner('MISS',null,COL.gold,0.9);
+  }
+  for (let p=0;p<2;p++){ const g=G.groups[p]; if (g && isCleared(w,g) && !G.announcedEight[p]){ G.announcedEight[p]=true; banner(G.names[p]+' IS ON THE 8',null,COL.gold,1.4); } }
+  startTurn();
+}
+function gameOver(winner,reason){
+  G.phase='over'; G.over={winner,reason,t:0};
+  SFX.play(winner===0?'win':'lose');
+  banner(winner===0?'HAVIT WINS!':'AFEK WINS', null, winner===0?COL.uigreen:COL.uired, 1.4);
+}
+function placePos(){
+  const h=rayPlane(mouse.x*RW/VW,mouse.y*RH/VH,P.R); let x=h?h.x:P.L/4, y=h?h.y:P.W/2;
+  x=clamp(x,P.R+0.003,(G.kitchen?P.L/4:P.L-P.R-0.003)); y=clamp(y,P.R+0.003,P.W-P.R-0.003);
+  return {x,y};
+}
+function enterPlace(){
+  if (G.phase!=='aim' || G.turn!==0 || !G.ballInHand) return;
+  const c=G.world.balls[0]; G.placeFrom={x:c.x,y:c.y}; c.on=false; G.phase='place'; G.dragging=false; G.aimLocked=false;
+}
+function shootHuman(){
+  if (G.aim.power<0.02){ G.aim.power=0; return; }
+  updateAutoCall();
+  beginStroke({angle:G.aim.angle, V:powerToV(G.aim.power), a:G.aim.a, b:G.aim.b, elev:G.aim.elev, called:G.calledPocket});
+}
+// Held aim keys (Left/Right or Z/X): after a 0.15 s hold the cue keeps turning, accelerating
+// from 8 deg/s to 50 deg/s over one second; with Shift a steady 0.6 deg/s for fine adjustment.
+function keyAim(dt){
+  const L=keysHeld.has('ArrowLeft')||keysHeld.has('z')||keysHeld.has('Z'), Rt=keysHeld.has('ArrowRight')||keysHeld.has('x')||keysHeld.has('X');
+  const dir=(Rt?1:0)-(L?1:0);
+  if (dir){ G.keyAimT=(G.keyAimT||0)+dt;
+    if (G.keyAimT>0.15){ const sh=keysHeld.has('Shift'), rate=sh?0.6:Math.min(50,8+42*(G.keyAimT-0.15)); G.aim.angle+=dir*rate*Math.PI/180*dt; } }
+  else G.keyAimT=0;
+}
+function updateGame(dt){
+  G.time+=dt; Cam.update(dt); ACam.update(dt);
+  if (locked() && !wantLock()) freeMouse();
+  if (G.banner){ G.banner.t-=dt; if (G.banner.t<=0) G.banner=null; }
+  const w=G.world;
+  for (const s of w.sinks) s.t+=dt;
+  for (let i=w.sinks.length-1;i>=0;i--) if (w.sinks[i].t>0.32) w.sinks.splice(i,1);
+  if (G.paused || G.help) return;
+  switch(G.phase){
+    case 'aim':
+      if (G.turn===0 && !G.aimLocked) keyAim(dt);
+      if (G.charging){ G.chargeT+=dt; const ph=(G.chargeT/1.6)%2; G.aim.power=ph<1?ph:2-ph; }
+      updateAutoCall(); syncAnchor(); break;
+    case 'think': {
+      const ai=G.ai; ai.t+=dt;
+      if (ai.t>=0.3){
+        if (!ai.done){ const t0=performance.now(); while (performance.now()-t0<9){ const r=ai.gen.next(); if (r.done){ ai.done=true; ai.shot=r.value; break; } } }
+        if (ai.done && ai.t>0.9){
+          const D=DIFFS[Settings.diff], sh=ai.shot;
+          const noise = sh.brk ? 0.25 : D.aimErr;
+          sh.angle += gauss()*noise*Math.PI/180; sh.V = clamp(sh.V*(1+gauss()*(sh.brk?0.03:D.pwrErr)),0.25,P.VMAX);
+          G.calledPocket = needsCall() ? sh.called : -1;
+          let d=sh.angle-G.aim.angle; d=Math.atan2(Math.sin(d),Math.cos(d));
+          G.aiAnim={from:G.aim.angle, d, t:0, dur:0.45+Math.abs(d)*0.25, pull:0.5, p:vToPower(sh.V), shot:sh};
+          G.aim.a=sh.a; G.aim.b=sh.b; G.aim.elev=sh.elev; G.phase='aiAim';
+        }
+      }
+      syncAnchor(); break; }
+    case 'aiAim': {
+      const A=G.aiAnim; A.t+=dt;
+      if (A.t<A.dur) G.aim.angle=A.from+A.d*ease(A.t/A.dur);
+      else if (A.t<A.dur+A.pull){ G.aim.angle=A.from+A.d; G.aim.power=A.p*ease((A.t-A.dur)/A.pull); }
+      else { G.aim.power=A.p; beginStroke(A.shot); }
+      syncAnchor(); break; }
+    case 'stroke': G.stroke.t+=dt; if (G.stroke.t>=G.stroke.dur) doStrike(); break;
+    case 'roll': {
+      G.rollT+=dt; G.acc+=Math.min(dt,0.05); let n=0;
+      while (G.acc>=P.DT && n<60){ stepWorld(w,P.DT); G.acc-=P.DT; n++; }
+      if (!anyMoving(w) && w.sinks.length===0){ for (const b of w.balls){ b.vx=b.vy=b.wx=b.wy=b.wz=0; } resolveShot(); }
+      break; }
+    case 'over': G.over.t+=dt; G.rollT+=dt; break;
+  }
+}
+
+// ============================ 14. INPUT ============================
+const mouse={x:0,y:0,px:0,py:0,in:false};
+// Pointer lock ("mouse captured"): the cursor is hidden and can never hit the edge of the screen,
+// so aiming by moving the mouse is unbounded. If the browser/iframe refuses it, Lock.ok=false and
+// the game falls back to ordinary relative aiming. The screen edge never turns the cue by itself.
+const Lock={ok:!!canvas.requestPointerLock, exitAt:0, dragDY:0};
+const locked=()=>document.pointerLockElement===canvas;
+function wantLock(){ return Scene.name==='game' && !G.paused && !G.help && G.phase!=='place' && G.phase!=='over'; }
+function grabMouse(){ if (!Lock.ok || locked()) return; try { const r=canvas.requestPointerLock(); if (r&&r.catch) r.catch(()=>{ Lock.ok=false; }); } catch(e){ Lock.ok=false; } }
+function freeMouse(){ if (locked()) document.exitPointerLock(); }
+document.addEventListener('pointerlockchange',()=>{ if (!locked()){ Lock.exitAt=performance.now(); mouse.in=false; if (G.dragging){ G.dragging=false; G.aim.power=0; } } });
+document.addEventListener('pointerlockerror',()=>{ Lock.ok=false; });
+const keysHeld=new Set();
+function toGame(e){ const r=canvas.getBoundingClientRect(); return [(e.clientX-r.left)*VW/r.width, (e.clientY-r.top)*VH/r.height]; }
+function spinFromMouse(){ let a=(mouse.x-619)/17*0.55, b=-(mouse.y-104)/17*0.55; const m=Math.hypot(a,b); if (m>0.5){ a*=0.5/m; b*=0.5/m; } G.aim.a=a; G.aim.b=b; }
+const inSpin = () => Math.hypot(mouse.x-619,mouse.y-104)<=19;
+// HUD regions where moving the mouse does NOT swing the aim
+const inHud = (x,y) => y<46 || (x<36 && y>66 && y<322) || (x>596 && y>66 && y<208) || inMiniMap(x,y) || (G.ballInHand && x>=MM.x && x<MM.x+mmW && y>=MM.y-28 && y<MM.y-4);
+function aimFromMiniMap(){ const cue=G.world.balls[0], x=(mouse.x-MM.x)/MM.s-0.12, y=(mouse.y-MM.y)/MM.s-0.12; if (Math.hypot(x-cue.x,y-cue.y)>0.01) G.aim.angle=Math.atan2(y-cue.y,x-cue.x); }
+canvas.addEventListener('mouseleave',()=>{ mouse.in=false; });
+
+canvas.addEventListener('mousemove',e=>{
+  [mouse.x,mouse.y]=toGame(e);
+  let ddx=mouse.x-mouse.px; mouse.px=mouse.x; mouse.py=mouse.y;
+  if (!mouse.in){ mouse.in=true; ddx=0; } if (Math.abs(ddx)>80) ddx=0;
+  for (const h of UI.hits) if (h.hover && mouse.x>=h.x&&mouse.x<h.x+h.w&&mouse.y>=h.y&&mouse.y<h.y+h.h) h.hover();
+  if (Scene.name!=='game' || G.paused || G.help || G.phase!=='aim' || G.turn!==0) return;
+  if (G.spinDrag){ spinFromMouse(); return; }
+  if (locked()){   // captured mouse: raw movement, no cursor, no screen edge
+    const mx=e.movementX||0, my=e.movementY||0;
+    if (Math.abs(mx)>300) return;   // ignore the odd spurious jump some browsers send
+    if (G.dragging){ Lock.dragDY+=my; G.aim.power=clamp(Lock.dragDY/130,0,1); return; }
+    if (G.aimLocked) return;                                  // aim path is locked: only the power drag moves
+    G.aim.angle += mx*(e.shiftKey?0.00035:0.0032); return;
+  }
+  if (G.dragging){ G.aim.power=clamp((mouse.y-G.dragStart[1])/130,0,1); return; }
+  if (G.aimLocked) return;
+  if (e.buttons&1 && inMiniMap(mouse.x,mouse.y)){ aimFromMiniMap(); return; }
+  if (inHud(mouse.x,mouse.y)) return;
+  G.aim.angle += ddx*(e.shiftKey?0.00035:0.0032);
+});
+canvas.addEventListener('mousedown',e=>{
+  SFX.init(); canvas.focus(); e.preventDefault();
+  if (locked()){   // captured: every left click starts a stroke, right click cancels it
+    if (Scene.name!=='game' || G.paused || G.phase!=='aim' || G.turn!==0) return;
+    if (e.button===2){ if (G.dragging){ G.dragging=false; G.aim.power=0; } else G.aimLocked=false; return; }   // right click: cancel the pull, or unlock the aim
+    if (e.button===0){ if (!G.aimLocked){ G.aimLocked=true; G.aim.power=0; SFX.play('ui'); } else { G.dragging=true; Lock.dragDY=0; G.aim.power=0; } }
+    return;
+  }
+  [mouse.x,mouse.y]=toGame(e); mouse.px=mouse.x;
+  if (G.help){ G.help=false; return; }
+  for (const h of UI.hits){ if (mouse.x>=h.x&&mouse.x<h.x+h.w&&mouse.y>=h.y&&mouse.y<h.y+h.h){ SFX.play('select'); h.action(); return; } }
+  if (Scene.name!=='game' || G.paused) return;
+  if (e.button===2){ if (G.dragging){ G.dragging=false; G.aim.power=0; } else G.aimLocked=false; return; }
+  if (G.phase==='place'){
+    const p=placePos();
+    if (validCuePos(G.world,p.x,p.y,G.kitchen)){ const c=G.world.balls[0]; c.x=p.x; c.y=p.y; c.on=true; G.phase='aim'; autoAim(); syncAnchor(); SFX.play('ui'); }
+    return;
+  }
+  if (G.phase!=='aim' || G.turn!==0) return;
+  if (inSpin()){ G.spinDrag=true; spinFromMouse(); return; }
+  if (inMiniMap(mouse.x,mouse.y) && !G.aimLocked){ aimFromMiniMap(); SFX.play('ui'); return; }
+  const cue=G.world.balls[0];
+  if (G.ballInHand && raySphere(mouse.x*RW/VW,mouse.y*RH/VH,cue.x,cue.y,P.R,P.R*1.8)){ enterPlace(); return; }
+  if (!G.aimLocked){ G.aimLocked=true; G.aim.power=0; SFX.play('ui'); if (Lock.ok) grabMouse(); return; }   // first click locks the aim path
+  Lock.dragDY=0; G.dragging=true; G.dragStart=[mouse.x,mouse.y]; G.aim.power=0;                        // then hold + drag down sets the power, release shoots
+});
+window.addEventListener('mouseup',()=>{
+  if (G.spinDrag){ G.spinDrag=false; return; }
+  if (G.dragging){ G.dragging=false; if (Scene.name==='game' && G.phase==='aim') shootHuman(); }
+});
+canvas.addEventListener('contextmenu',e=>e.preventDefault());
+window.addEventListener('keydown',e=>{
+  SFX.init();
+  const k=(e.code&&/^Key[A-Z]$/.test(e.code))?e.code[3].toLowerCase():e.key;   // physical letter key, so WASD etc. work on non-Latin layouts (e.g. Hebrew)
+  if (['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' '].includes(k)) e.preventDefault();
+  keysHeld.add(k); if (k==='Shift') keysHeld.add('Shift');
+  if (G.help){ G.help=false; return; }
+  if (k==='m'||k==='M'){ Settings.sound=!Settings.sound; saveSettings(); }
+  if (Scene.name==='title'){
+    const items=titleMenu();
+    if (k==='ArrowDown'){ Scene.sel=(Scene.sel+1)%items.length; SFX.play('ui'); }
+    else if (k==='ArrowUp'){ Scene.sel=(Scene.sel+items.length-1)%items.length; SFX.play('ui'); }
+    else if (k==='Enter'||k===' '){ SFX.play('select'); items[Scene.sel].act(1); }
+    else if ((k==='ArrowLeft'||k==='ArrowRight') && items[Scene.sel].adj){ items[Scene.sel].act(k==='ArrowLeft'?-1:1); SFX.play('ui'); }
+    else if (k==='Escape' && Scene.sub){ Scene.sub=null; Scene.sel=1; SFX.play('ui'); }
+    return;
+  }
+  if (k==='Escape'){
+    if (performance.now()-Lock.exitAt<400) return;   // this Esc only freed the captured mouse
+    if (G.phase==='place'){ const c=G.world.balls[0]; if (G.placeFrom){ c.x=G.placeFrom.x; c.y=G.placeFrom.y; } c.on=true; G.phase='aim'; syncAnchor(); return; }
+    if (G.phase!=='over') G.paused=!G.paused; return;
+  }
+  if (k==='h'||k==='H'){ G.help=true; return; }
+  if (G.paused || G.phase!=='aim' || G.turn!==0) return;
+  const step=0.05;
+  const clampSpin=()=>{ const m=Math.hypot(G.aim.a,G.aim.b); if (m>0.5){ G.aim.a*=0.5/m; G.aim.b*=0.5/m; } };
+  switch(k){
+    case 'ArrowLeft': case 'ArrowRight': case 'z': case 'Z': case 'x': case 'X':   // tap = one small step, hold = keeps turning (see keyAim)
+      if (!e.repeat){ const dir=(k==='ArrowLeft'||k==='z'||k==='Z')?-1:1; G.aim.angle+=dir*(e.shiftKey?0.02:0.2)*Math.PI/180; G.keyAimT=0; } break;
+    case 'w': case 'W': G.aim.b+=step; clampSpin(); break;
+    case 's': case 'S': G.aim.b-=step; clampSpin(); break;
+    case 'a': case 'A': G.aim.a-=step; clampSpin(); break;
+    case 'd': case 'D': G.aim.a+=step; clampSpin(); break;
+    case 'r': case 'R': G.aim.a=0; G.aim.b=0; G.aim.elev=0; break;
+    case 'q': case 'Q': G.aim.elev=clamp(G.aim.elev-2.5,0,45); break;
+    case 'e': case 'E': G.aim.elev=clamp(G.aim.elev+2.5,0,45); break;
+    case 'b': case 'B': enterPlace(); break;
+    case 'c': case 'C': if (needsCall()){ G.manualCall=((G.calledPocket<0?-1:G.calledPocket)+1)%6; SFX.play('ui'); } break;
+    case ' ': if (!e.repeat && !G.charging){ if (!G.aimLocked && G.phase==='aim' && G.turn===0) G.aimLocked=true; else { G.charging=true; G.chargeT=0; } } break;
+  }
+});
+window.addEventListener('blur',()=>keysHeld.clear());
+window.addEventListener('keyup',e=>{ if (e.code&&/^Key[A-Z]$/.test(e.code)){ keysHeld.delete(e.code[3].toLowerCase()); keysHeld.delete(e.code[3]); } keysHeld.delete(e.key); if (e.key.length===1){ keysHeld.delete(e.key.toLowerCase()); keysHeld.delete(e.key.toUpperCase()); } if (e.key===' ' && G.charging){ G.charging=false; if (Scene.name==='game' && G.phase==='aim') shootHuman(); } });
+
+// ============================ 15. MAIN LOOP ============================
+function fit(){ const s=Math.min(innerWidth/VW, innerHeight/VH), k=s; canvas.style.width=VW*k+'px'; canvas.style.height=VH*k+'px'; }
+window.addEventListener('resize',fit);
+let last=performance.now(), perf=0, slowN=0;
+function frame(now){
+  const dt=Math.min(0.05,(now-last)/1000); last=now;
+  Scene.t+=dt;
+  const t0=performance.now();
+  if (Scene.name==='title'){ G.time+=dt; renderTitle(dt); }
+  else { updateGame(dt); renderGame(); }
+  ctx.putImageData(FB,0,0);
+  perf=perf*0.95+(performance.now()-t0)*0.05;
+  if (Settings.gfx && Scene.name==='game' && ++slowN>150 && perf>48){ Settings.gfx=0; saveSettings(); applyQuality(); }   // auto-fallback to STANDARD on slow machines
+  requestAnimationFrame(frame);
+}
+fit(); buildScene(); newGame(0); Scene.name='title';
+requestAnimationFrame(frame);
+
+// Debug / test API
+window.HPP = { aiPlan, applyQuality, Settings, HFONT, lincAt, LINC_W, LINC_H, buildEmb, EMB_W, EMB_H, P, G, SEGS, POCKETS, strike, stepWorld, simulate, evaluateShot, createWorld, makeBall, rackBalls, newRec, castRay, Cam, ACam, Commentary,
+  makeHavit, makeAfek, updateGame, newGame, Scene, CAM, RIG, setCam, render3D, renderGame, rigCamera, proj, R3, MESH, perf:()=>perf, enterPlace, placePos, mouse };
+</script>
+</body>
+</html>
